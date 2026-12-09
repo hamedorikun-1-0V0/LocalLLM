@@ -1,0 +1,1025 @@
+diff --git a/backends/exllamav3/model.py b/backends/exllamav3/model.py
+index a7400b3..c6c42fc 100644
+--- a/backends/exllamav3/model.py
++++ b/backends/exllamav3/model.py
+@@ -2,6 +2,7 @@ import asyncio
+ from collections import OrderedDict
+ from dataclasses import dataclass
+ import gc
++import os
+ import pathlib
+ import re
+ import time
+@@ -423,14 +424,27 @@ class ExllamaV3Container:
+ 
+         # Prepare vision model if requested in config
+         self.vision_model = None
++        self._vision_loaded = False
++        self._vision_lazy = False
+         self.use_vision = kwargs.get("vision", False)
+         # Must be set before the vision component is loaded
+         self.config.infer_params.vision_pinned = unwrap(kwargs.get("vision_offload"), False)
+         if self.use_vision:
+             if "vision" in self.config.model_classes:
+                 self.vision_model = Model.from_config(self.config, component="vision")
++                lazy_env = os.environ.get("EXL3_VISION_LAZY_LOAD", "1").strip().lower()
++                self._vision_lazy = bool(
++                    self.config.infer_params.vision_pinned
++                    and lazy_env not in ("", "0", "false", "off")
++                )
+                 if self.config.infer_params.vision_pinned:
+-                    xlogger.info("Keeping vision model weights in system RAM (vision_offload).")
++                    if self._vision_lazy:
++                        xlogger.info(
++                            "Vision model configured for true on-demand lazy loading "
++                            "(0 MiB RAM until first image request; EXL3_VISION_LAZY_LOAD=1)."
++                        )
++                    else:
++                        xlogger.info("Keeping vision model weights in system RAM (vision_offload).")
+                 image_embedding_cache.configure(config.memory.sysmem_multimodal_cache)
+             else:
+                 xlogger.warning(
+@@ -1307,11 +1321,41 @@ class ExllamaV3Container:
+         else:
+             xlogger.info(f"Warmup finished in {elapsed:.1f} s")
+ 
++    @torch.inference_mode()
++    def ensure_vision_loaded_sync(self):
++        if not self.use_vision or self.vision_model is None or self._vision_loaded:
++            return
++        t0 = time.perf_counter()
++        xlogger.info("[lazy-vision] Loading vision tower on demand...")
++        for _ in self.vision_model.load_gen(
++            reserve_per_device=None if self.gpu_split else self.autosplit_reserve,
++            use_per_device=self.gpu_split or None,
++        ):
++            pass
++        self._vision_loaded = True
++        xlogger.info(f"[lazy-vision] Vision tower loaded in {time.perf_counter() - t0:.2f}s.")
++
++    @torch.inference_mode()
++    def unload_vision_lazy_sync(self):
++        if not self.use_vision or self.vision_model is None or not self._vision_loaded:
++            return
++        self.vision_model.unload()
++        if self.config is not None and getattr(self.config, "stc", None) is not None:
++            for fn in list(self.config.stc.handles):
++                self.config.stc.release_file(fn)
++        self._vision_loaded = False
++        gc.collect()
++        if torch.cuda.is_available():
++            torch.cuda.empty_cache()
++        if hasattr(torch._C, "_host_emptyCache"):
++            torch._C._host_emptyCache()
++        xlogger.info("[lazy-vision] Vision tower unloaded back to 0 MiB RAM.")
++
+     @torch.inference_mode()
+     def load_model_sync(self, progress_callback=None):
+         # exllamav3 asserts on reserve_per_device and use_per_device together,
+         # so a model with a manual split gets the split and not the reserve
+-        if self.use_vision:
++        if self.use_vision and not self._vision_lazy:
+             for value in self.vision_model.load_gen(
+                 reserve_per_device=None if self.gpu_split else self.autosplit_reserve,
+                 use_per_device=self.gpu_split or None,
+@@ -1319,6 +1363,7 @@ class ExllamaV3Container:
+             ):
+                 if value:
+                     yield value
++            self._vision_loaded = True
+ 
+         if self.draft_loads_separately:
+             for value in self.draft_model.load_gen(
+@@ -1520,8 +1565,10 @@ class ExllamaV3Container:
+                 self.draft_config = None
+                 self.draft_cache = None
+ 
+-            if self.use_vision:
+-                self.vision_model.unload()
++            if self.use_vision and self.vision_model is not None:
++                if self._vision_loaded:
++                    self.vision_model.unload()
++                self._vision_loaded = False
+                 self.vision_model = None
+ 
+             gc.collect()
+@@ -1767,6 +1814,7 @@ class ExllamaV3Container:
+         channel_parser=None,
+         label: Optional[str] = None,
+         return_logits: bool = False,
++        prompt_ids: Optional[torch.Tensor] = None,
+     ) -> AsyncIterator[Dict[str, Any]]:
+         """
+         Generates a response iteratively (streaming) for a given prompt.
+@@ -1821,6 +1869,7 @@ class ExllamaV3Container:
+                 channel_parser=channel_parser,
+                 label=label,
+                 return_logits=return_logits,
++                prompt_ids=prompt_ids,
+             ):
+                 yield generation_chunk
+         finally:
+@@ -2455,6 +2504,7 @@ class ExllamaV3Container:
+         channel_parser=None,
+         label: Optional[str] = None,
+         return_logits: bool = False,
++        prompt_ids: Optional[torch.Tensor] = None,
+     ):
+         """
+         Create generator function for prompt completion.
+@@ -2512,15 +2562,18 @@ class ExllamaV3Container:
+         stop_conditions += self.config.eos_token_id_list
+         stop_conditions = list(set(stop_conditions))
+ 
+-        input_ids = [
+-            self.encode_prompt(
+-                prompt,
+-                add_bos=add_bos_token,
+-                encode_special_tokens=True,
+-                embeddings=mm_embeddings_content,
+-            )
+-            for prompt in prompts
+-        ]
++        if prompt_ids is not None:
++            input_ids = [prompt_ids]
++        else:
++            input_ids = [
++                self.encode_prompt(
++                    prompt,
++                    add_bos=add_bos_token,
++                    encode_special_tokens=True,
++                    embeddings=mm_embeddings_content,
++                )
++                for prompt in prompts
++            ]
+ 
+         # The first index will always be the positive prompt
+         context_len = input_ids[0].size(dim=-1)
+diff --git a/backends/exllamav3/vision.py b/backends/exllamav3/vision.py
+index c2cd150..fd6e3ee 100644
+--- a/backends/exllamav3/vision.py
++++ b/backends/exllamav3/vision.py
+@@ -1,9 +1,14 @@
+ """Vision utilities for ExLlamaV3."""
+ 
++import asyncio
++import os
++import time
+ from collections import OrderedDict
+ from hashlib import blake2b
+ from typing import TYPE_CHECKING, Iterable, Optional
+ 
++import torch
++
+ from common.optional_dependencies import dependencies
+ from common.image_util import get_image
+ from common.logger import xlogger
+@@ -132,11 +137,85 @@ async def get_image_embedding_exl3(
+         return embedding, True
+ 
+     image = await get_image(url)
+-    embedding = container.vision_model.get_image_embeddings(
+-        tokenizer=container.tokenizer,
+-        image=image,
+-        text_alias=None,
++
++    # Elastic micro-lending for low-VRAM vision encoding: when physical free VRAM is tight
++    # (and user has not manually lent VRAM out), temporarily lend ~960 MiB of MoE expert slabs
++    # back to Windows WDDM so vision encoding never OOMs, then reclaim immediately afterwards.
++    min_free_mb = int(os.environ.get("EXL3_VISION_ELASTIC_MIN_FREE_MB", "900") or "0")
++    lend_mb = int(os.environ.get("EXL3_VISION_ELASTIC_LEND_MB", "960") or "960")
++    exl_model = getattr(container, "model", None)
++    need_micro_lend = False
++    if (
++        min_free_mb > 0
++        and lend_mb > 0
++        and exl_model is not None
++        and hasattr(exl_model, "lend_vram")
++        and not getattr(container, "_manual_vram_lent", False)
++        and torch.cuda.is_available()
++    ):
++        try:
++            free_b, _ = torch.cuda.mem_get_info(0)
++            free_mb = free_b / (1024 * 1024)
++            already_lent = any(getattr(m, "_lent_state", None) for m in exl_model)
++            if free_mb < min_free_mb and not already_lent:
++                need_micro_lend = True
++        except Exception:
++            need_micro_lend = False
++
++    lazy_vision = bool(getattr(container, "_vision_lazy", False))
++    lazy_unload = (
++        lazy_vision
++        and os.environ.get("EXL3_VISION_LAZY_UNLOAD", "1").strip().lower()
++        not in ("", "0", "false", "off")
+     )
++    need_load_vision = lazy_vision and not getattr(container, "_vision_loaded", True)
++
++    if need_micro_lend or need_load_vision:
++        t0 = time.perf_counter()
++        await container.load_lock.acquire()
++        lent_bytes = 0
++        try:
++            if need_micro_lend:
++                await container.wait_for_jobs()
++                lent_bytes = await asyncio.to_thread(
++                    exl_model.lend_vram,
++                    lend_mb * 1024 * 1024,
++                    22,
++                )
++                if lent_bytes > 0:
++                    xlogger.info(
++                        f"[elastic-vision] Temporarily lent {lent_bytes / (1024 * 1024):.1f} MiB "
++                        f"MoE VRAM before vision encoding."
++                    )
++            if not getattr(container, "_vision_loaded", True):
++                await asyncio.to_thread(container.ensure_vision_loaded_sync)
++            embedding = await asyncio.to_thread(
++                container.vision_model.get_image_embeddings,
++                tokenizer=container.tokenizer,
++                image=image,
++                text_alias=None,
++            )
++        finally:
++            try:
++                if lazy_unload:
++                    await asyncio.to_thread(container.unload_vision_lazy_sync)
++                if lent_bytes > 0:
++                    torch.cuda.empty_cache()
++                    restored = await asyncio.to_thread(exl_model.reclaim_vram)
++                    xlogger.info(
++                        f"[elastic-vision] Reclaimed {restored / (1024 * 1024):.1f} MiB "
++                        f"MoE VRAM after vision encoding ({time.perf_counter() - t0:.2f}s total)."
++                    )
++            finally:
++                container.load_lock.release()
++                async with container.load_condition:
++                    container.load_condition.notify_all()
++    else:
++        embedding = container.vision_model.get_image_embeddings(
++            tokenizer=container.tokenizer,
++            image=image,
++            text_alias=None,
++        )
+ 
+     cached = image_embedding_cache.put(key, url, embedding, protected)
+     size = embedding_nbytes(embedding)
+diff --git a/common/status_display.py b/common/status_display.py
+index e376baa..dc1c967 100644
+--- a/common/status_display.py
++++ b/common/status_display.py
+@@ -41,6 +41,7 @@ class JobStatus:
+     prefill_tokens: int = 0
+     gen_tokens: int = 0
+     created: float = field(default_factory=time.monotonic)
++    started_at: float = 0.0
+     samples: deque = field(default_factory=deque)
+     first_generated: float = 0.0
+     last_generated: float = 0.0
+@@ -82,6 +83,8 @@ class JobStatus:
+             return
+ 
+         self.stage = "prefill"
++        if not self.started_at:
++            self.started_at = time.monotonic()
+         self.cached_tokens = cached_tokens
+         self.prefill_tokens = cached_tokens
+         self._changed()
+@@ -94,6 +97,8 @@ class JobStatus:
+             return
+ 
+         self.stage = "prefill"
++        if not self.started_at:
++            self.started_at = time.monotonic()
+         self.prefill_tokens = max(self.prefill_tokens, progress)
+         self._changed()
+ 
+diff --git a/endpoints/OAI/utils/chat_completion.py b/endpoints/OAI/utils/chat_completion.py
+index 2d47e03..88f33ec 100644
+--- a/endpoints/OAI/utils/chat_completion.py
++++ b/endpoints/OAI/utils/chat_completion.py
+@@ -29,6 +29,10 @@ from common.networking import (
+     DisconnectHandler,
+ )
+ from common.utils import unwrap
++from endpoints.OAI.utils.turn_token_cache import (
++    resolve_exact_prompt_ids,
++    turn_token_cache,
++)
+ from endpoints.OAI.types.chat_completion import (
+     REASONING_FIELDS,
+     ChatCompletionLogprobs,
+@@ -823,6 +827,7 @@ async def _chat_stream_collector(
+     streaming_mode: bool = True,
+     disconnect_handler: DisconnectHandler = None,
+     label: Optional[str] = None,
++    prompt_ids=None,
+ ):
+     """
+     Starts a request on the backend and collects generations while tracking phase, for a single
+@@ -926,8 +931,9 @@ async def _chat_stream_collector(
+     # reasoning (the grammar allows it); the client gets the JSON alone
+     strip_content_lead = bool(params.json_schema)
+ 
+-    # Collect logprobs
++    # Collect logprobs & exact generated token IDs for turn-level prefix reuse
+     collected_logprobs = []
++    collected_token_ids: list[int] = []
+ 
+     try:
+         new_generation = mc.stream_generate(
+@@ -939,6 +945,7 @@ async def _chat_stream_collector(
+             reasoning_phase=phase_applied,
+             channel_parser=channel_parser,
+             label=label,
++            prompt_ids=prompt_ids,
+         )
+         generation = {"index": task_idx}
+         async for generation in new_generation:
+@@ -952,6 +959,9 @@ async def _chat_stream_collector(
+ 
+             text = generation.get("text", "")
+             finish_reason = generation.get("finish_reason")
++            chunk_tids = generation.get("token_ids")
++            if chunk_tids:
++                collected_token_ids.extend(chunk_tids)
+ 
+             events = parser.feed(text) if text else []
+             if finish_reason:
+@@ -1045,6 +1055,52 @@ async def _chat_stream_collector(
+ 
+             # End
+             if finish_reason:
++                if (
++                    finish_reason in ("stop", "tool_calls")
++                    and collected_token_ids
++                    and not params.continue_final_message
++                    and not (
++                        mm_embeddings is not None
++                        and getattr(mm_embeddings, "content", None)
++                        and getattr(mc, "inkling", False)
++                    )
++                ):
++                    try:
++                        if prompt_ids is not None:
++                            p_ids_list = prompt_ids.flatten().tolist()
++                        else:
++                            add_bos = (
++                                params.add_bos_token
++                                if params.add_bos_token is not None
++                                else mc.hf_model.add_bos_token()
++                            )
++                            add_bos = bool(
++                                add_bos and getattr(mc, "bos_token_id", None) is not None
++                            )
++                            p_ids_list = (
++                                mc.encode_prompt(
++                                    prompt,
++                                    add_bos=add_bos,
++                                    encode_special_tokens=True,
++                                    embeddings=(mm_embeddings.content if mm_embeddings else []),
++                                )
++                                .flatten()
++                                .tolist()
++                            )
++                        parsed_tools = (
++                            _parse_tool_calls(full_tool, tool_format, label, param_types)
++                            if full_tool
++                            else None
++                        )
++                        turn_token_cache.record(
++                            prompt_ids=p_ids_list,
++                            generated_ids=collected_token_ids,
++                            content=full_content,
++                            reasoning=full_reasoning,
++                            tool_calls=parsed_tools,
++                        )
++                    except Exception as _rec_err:
++                        xlogger.debug(f"Exact-token turn cache record skipped: {_rec_err}")
+                 break
+ 
+         # In non-streaming mode, return everything as a single result
+@@ -1096,6 +1152,11 @@ async def stream_generate_chat_completion(
+         # Determine if we're streaming content or reasoning_content to start with
+         start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
+ 
++        # Replay exact generated token IDs for prior assistant turns when available
++        exact_prompt_ids = await resolve_exact_prompt_ids(
++            data, prompt, embeddings, model.container, format_messages_with_template
++        )
++
+         # For aggregating usage
+         usage_stats_list = []
+ 
+@@ -1119,6 +1180,7 @@ async def stream_generate_chat_completion(
+                     streaming_mode=True,
+                     disconnect_handler=disconnect_handler,
+                     label=_gen_label(request, "chat/completions", data.n, idx, True),
++                    prompt_ids=exact_prompt_ids,
+                 )
+             )
+             gen_tasks.append(gen_task)
+@@ -1222,6 +1284,11 @@ async def generate_chat_completion(
+         # Determine if we're generating content or reasoning_content to start with
+         start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
+ 
++        # Replay exact generated token IDs for prior assistant turns when available
++        exact_prompt_ids = await resolve_exact_prompt_ids(
++            data, prompt, embeddings, model.container, format_messages_with_template
++        )
++
+         # Create a stream collector for each choice
+         for idx in range(0, data.n):
+             task_gen_params = data.model_copy(deep=True)
+@@ -1238,6 +1305,7 @@ async def generate_chat_completion(
+                     streaming_mode=False,
+                     disconnect_handler=disconnect_handler,
+                     label=_gen_label(request, "chat/completions", data.n, idx, False),
++                    prompt_ids=exact_prompt_ids,
+                 )
+             )
+             gen_tasks.append(gen_task)
+diff --git a/endpoints/OAI/utils/turn_token_cache.py b/endpoints/OAI/utils/turn_token_cache.py
+new file mode 100644
+index 0000000..c05ff19
+--- /dev/null
++++ b/endpoints/OAI/utils/turn_token_cache.py
+@@ -0,0 +1,382 @@
++"""Exact-token turn cache for multi-turn KV & recurrent prefix reuse.
++
++Records the exact generated token IDs (including thinking/reasoning tokens and
++verbatim BPE boundaries) of each completed assistant turn keyed by
++(prefix_token_hash, normalized_assistant_signature). On subsequent turns,
++replays those exact token IDs directly into the model backend instead of
++re-tokenizing template-trimmed text, preventing prefix cache invalidation from:
++  1. Chat template `| trim` / whitespace normalization around `<think>` tags
++  2. Clients omitting `reasoning_content` on follow-up turns
++  3. BPE re-tokenization boundary drift
++"""
++
++from __future__ import annotations
++
++from collections import OrderedDict
++from dataclasses import dataclass
++import hashlib
++import json
++import os
++import struct
++import threading
++from typing import Any, Optional
++
++import torch
++
++try:
++    from common.tabby_config import config
++except Exception:
++    config = None
++from common.logger import xlogger
++
++
++def _hash_token_ids(ids: list[int] | tuple[int, ...]) -> str:
++    h = hashlib.blake2b(digest_size=16)
++    if ids:
++        h.update(struct.pack(f"<{len(ids)}i", *ids))
++    return h.hexdigest()
++
++
++def _canonical_tool_calls(tool_calls: Any) -> list[dict[str, str]]:
++    if not tool_calls:
++        return []
++    out: list[dict[str, str]] = []
++    for tc in tool_calls:
++        if hasattr(tc, "model_dump"):
++            tc = tc.model_dump()
++        if not isinstance(tc, dict):
++            continue
++        fn = tc.get("function") or {}
++        if hasattr(fn, "model_dump"):
++            fn = fn.model_dump()
++        name = str(fn.get("name") or "")
++        args = fn.get("arguments")
++        if isinstance(args, str):
++            try:
++                args_norm = json.dumps(json.loads(args), sort_keys=True, ensure_ascii=False)
++            except Exception:
++                args_norm = args.strip()
++        elif args is None:
++            args_norm = ""
++        else:
++            args_norm = json.dumps(args, sort_keys=True, ensure_ascii=False)
++        out.append({"name": name, "arguments": args_norm})
++    return out
++
++
++def _extract_text_content(content: Any) -> str:
++    if content is None:
++        return ""
++    if isinstance(content, str):
++        return content.strip()
++    if isinstance(content, list):
++        parts = []
++        for item in content:
++            if isinstance(item, str):
++                parts.append(item)
++            elif isinstance(item, dict) and item.get("type") == "text":
++                parts.append(str(item.get("text") or ""))
++            elif hasattr(item, "type") and getattr(item, "type", None) == "text":
++                parts.append(str(getattr(item, "text", "") or ""))
++        return "".join(parts).strip()
++    return str(content).strip()
++
++
++def _assistant_signature(content: Any, tool_calls: Any) -> str:
++    payload = {
++        "c": _extract_text_content(content),
++        "t": _canonical_tool_calls(tool_calls),
++    }
++    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
++    return hashlib.blake2b(raw, digest_size=16).hexdigest()
++
++
++def _reasoning_signature(reasoning: Optional[str]) -> str:
++    s = (reasoning or "").strip()
++    if not s:
++        return ""
++    return hashlib.blake2b(s.encode("utf-8"), digest_size=8).hexdigest()
++
++
++@dataclass(frozen=True)
++class ExactTurnEntry:
++    token_ids: tuple[int, ...]
++    reasoning_sig: str
++
++
++class ExactTokenTurnCache:
++    """Thread-safe LRU cache mapping (prefix_hash, assistant_sig) -> ExactTurnEntry."""
++
++    def __init__(self, max_entries: int = 1024):
++        self.max_entries = max_entries
++        self._lock = threading.Lock()
++        self._entries: OrderedDict[tuple[str, str], ExactTurnEntry] = OrderedDict()
++        self._persist_path: Optional[str] = None
++        self._loaded_from_disk = False
++
++    def _resolve_persist_path(self) -> Optional[str]:
++        disk_dir = getattr(getattr(config, "memory", None), "disk_cache_dir", None)
++        if not disk_dir:
++            return None
++        try:
++            d = str(disk_dir)
++            if os.path.isdir(d):
++                return os.path.join(d, "turn_token_cache.json")
++        except Exception:
++            pass
++        return None
++
++    def _ensure_loaded_locked(self):
++        if self._loaded_from_disk:
++            return
++        self._loaded_from_disk = True
++        path = self._resolve_persist_path()
++        self._persist_path = path
++        if not path or not os.path.exists(path):
++            return
++        try:
++            with open(path, "r", encoding="utf-8") as f:
++                rows = json.load(f)
++            if isinstance(rows, list):
++                for r in rows[-self.max_entries :]:
++                    key = (str(r["p"]), str(r["a"]))
++                    self._entries[key] = ExactTurnEntry(
++                        token_ids=tuple(int(x) for x in r["ids"]),
++                        reasoning_sig=str(r.get("r", "")),
++                    )
++                xlogger.info(
++                    f"Exact-token turn cache: restored {len(self._entries)} turn(s) from disk"
++                )
++        except Exception as e:
++            xlogger.debug(f"Exact-token turn cache disk load skipped: {e}")
++
++    def _save_to_disk_unlocked(self, snapshot: list[dict], path: Optional[str]):
++        if not path:
++            return
++        tmp = path + ".tmp"
++        try:
++            with open(tmp, "w", encoding="utf-8") as f:
++                json.dump(snapshot, f, separators=(",", ":"))
++            os.replace(tmp, path)
++        except Exception as e:
++            xlogger.debug(f"Exact-token turn cache disk save skipped: {e}")
++
++    def record(
++        self,
++        prompt_ids: list[int] | tuple[int, ...],
++        generated_ids: list[int] | tuple[int, ...],
++        content: Any,
++        reasoning: Optional[str],
++        tool_calls: Any,
++    ) -> None:
++        if not prompt_ids or not generated_ids:
++            return
++        p_hash = _hash_token_ids(prompt_ids)
++        a_sig = _assistant_signature(content, tool_calls)
++        r_sig = _reasoning_signature(reasoning)
++        key = (p_hash, a_sig)
++        entry = ExactTurnEntry(token_ids=tuple(int(x) for x in generated_ids), reasoning_sig=r_sig)
++
++        snapshot = None
++        path = None
++        with self._lock:
++            self._ensure_loaded_locked()
++            self._entries[key] = entry
++            self._entries.move_to_end(key)
++            while len(self._entries) > self.max_entries:
++                self._entries.popitem(last=False)
++            if self._persist_path:
++                path = self._persist_path
++                snapshot = [
++                    {"p": k[0], "a": k[1], "r": v.reasoning_sig, "ids": list(v.token_ids)}
++                    for k, v in self._entries.items()
++                ]
++        if snapshot is not None:
++            threading.Thread(
++                target=self._save_to_disk_unlocked,
++                args=(snapshot, path),
++                daemon=True,
++            ).start()
++
++    def lookup(
++        self,
++        prefix_ids: list[int] | tuple[int, ...],
++        content: Any,
++        client_reasoning: Optional[str],
++        tool_calls: Any,
++    ) -> Optional[ExactTurnEntry]:
++        if not prefix_ids:
++            return None
++        p_hash = _hash_token_ids(prefix_ids)
++        a_sig = _assistant_signature(content, tool_calls)
++        key = (p_hash, a_sig)
++        with self._lock:
++            self._ensure_loaded_locked()
++            entry = self._entries.get(key)
++            if entry is None:
++                return None
++            # Respect explicit user edits to reasoning_content
++            client_r_sig = _reasoning_signature(client_reasoning)
++            if client_r_sig and entry.reasoning_sig and client_r_sig != entry.reasoning_sig:
++                return None
++            self._entries.move_to_end(key)
++            return entry
++
++
++turn_token_cache = ExactTokenTurnCache()
++
++
++def _encode_fragment(mc, text: str, add_bos: bool, embeddings=None) -> list[int]:
++    if not text and not add_bos:
++        return []
++    t = mc.encode_prompt(
++        text, add_bos=add_bos, encode_special_tokens=True, embeddings=embeddings or []
++    )
++    return t.flatten().tolist()
++
++
++def _strip_bos_if_needed(prompt_str: str, template_vars: dict, mc) -> str:
++    bos_token = template_vars.get("bos_token")
++    if bos_token and mc.hf_model.add_bos_token() and prompt_str.startswith(bos_token):
++        return prompt_str.removeprefix(bos_token)
++    return prompt_str
++
++
++def _extract_closing_after_assistant(after_i_str: str, eos_str: str) -> str:
++    if eos_str:
++        pos = after_i_str.rfind(eos_str)
++        if pos != -1:
++            return after_i_str[pos:]
++    return ""
++
++
++async def resolve_exact_prompt_ids(
++    data,
++    fallback_prompt: str,
++    mm_embeddings,
++    mc,
++    format_messages_fn,
++) -> Optional[torch.Tensor]:
++    """Assemble exact prompt token IDs by replaying cached assistant turns where possible.
++
++    Returns a (1, seq_len) LongTensor if at least one assistant turn was replayed from
++    the exact-token turn cache, or None to fall back to standard string tokenization.
++    """
++    mm_list = (
++        list(mm_embeddings.content)
++        if (mm_embeddings is not None and getattr(mm_embeddings, "content", None))
++        else []
++    )
++    if (
++        not data.messages
++        or data.continue_final_message
++        or not data.add_generation_prompt
++        or (mm_list and getattr(mc, "inkling", False))
++    ):
++        return None
++
++    asst_indices = [i for i, m in enumerate(data.messages) if m.role == "assistant"]
++    if not asst_indices:
++        return None
++
++    add_bos = data.add_bos_token if data.add_bos_token is not None else mc.hf_model.add_bos_token()
++    add_bos = bool(add_bos and getattr(mc, "bos_token_id", None) is not None)
++
++    eos_token_id = getattr(mc.tokenizer, "eos_token_id", None)
++    eos_str = ""
++    if eos_token_id is not None:
++        try:
++            eos_str = mc.tokenizer.decode(
++                torch.tensor([[eos_token_id]]), decode_special_tokens=True
++            )
++            if isinstance(eos_str, list):
++                eos_str = eos_str[0]
++        except Exception:
++            eos_str = ""
++
++    base_tv = dict(data.template_vars or {})
++    cur_ids: Optional[list[int]] = None
++    last_end_str = ""
++    replayed_turns = 0
++    replayed_tokens = 0
++
++    try:
++        for i in asst_indices:
++            tv_gen = dict(base_tv)
++            tv_gen["add_generation_prompt"] = True
++            gen_prefix_str, _, tv_out = await format_messages_fn(data.messages[:i], tv_gen)
++            gen_prefix_str = _strip_bos_if_needed(gen_prefix_str, tv_out, mc)
++
++            if cur_ids is None:
++                cur_ids = _encode_fragment(mc, gen_prefix_str, add_bos=add_bos, embeddings=mm_list)
++            else:
++                if not gen_prefix_str.startswith(last_end_str):
++                    return None
++                delta_str = gen_prefix_str[len(last_end_str) :]
++                cur_ids.extend(_encode_fragment(mc, delta_str, add_bos=False, embeddings=mm_list))
++
++            msg = data.messages[i]
++            entry = turn_token_cache.lookup(
++                cur_ids,
++                content=msg.content,
++                client_reasoning=getattr(msg, "reasoning_content", None),
++                tool_calls=getattr(msg, "tool_calls", None),
++            )
++            tv_after = dict(base_tv)
++            tv_after["add_generation_prompt"] = False
++            after_i_str, _, tv_after_out = await format_messages_fn(
++                data.messages[: i + 1], tv_after
++            )
++            after_i_str = _strip_bos_if_needed(after_i_str, tv_after_out, mc)
++
++            if entry is None:
++                # Prior turn not in cache (e.g. from before restart): advance cur_ids via template
++                # rendering and KEEP scanning later turns (which may have been generated recently!).
++                if not after_i_str.startswith(gen_prefix_str):
++                    if not after_i_str.startswith(last_end_str):
++                        return None
++                    # Encode from scratch up to i+1 if no prior replay occurred
++                    if replayed_turns == 0:
++                        cur_ids = _encode_fragment(
++                            mc, after_i_str, add_bos=add_bos, embeddings=mm_list
++                        )
++                    else:
++                        return None
++                else:
++                    asst_body_str = after_i_str[len(gen_prefix_str) :]
++                    cur_ids.extend(
++                        _encode_fragment(mc, asst_body_str, add_bos=False, embeddings=mm_list)
++                    )
++                last_end_str = after_i_str
++                continue
++
++            cur_ids.extend(entry.token_ids)
++            replayed_turns += 1
++            replayed_tokens += len(entry.token_ids)
++
++            closing = _extract_closing_after_assistant(after_i_str, eos_str)
++            if closing:
++                if (
++                    eos_token_id is not None
++                    and entry.token_ids
++                    and entry.token_ids[-1] == eos_token_id
++                ):
++                    closing = closing[len(eos_str) :]
++                if closing:
++                    cur_ids.extend(_encode_fragment(mc, closing, add_bos=False, embeddings=mm_list))
++            last_end_str = after_i_str
++
++        if replayed_turns > 0 and cur_ids is not None:
++            if not fallback_prompt.startswith(last_end_str):
++                return None
++            tail_str = fallback_prompt[len(last_end_str) :]
++            cur_ids.extend(_encode_fragment(mc, tail_str, add_bos=False, embeddings=mm_list))
++            xlogger.info(
++                f"Exact-token turn cache: replayed {replayed_turns} assistant turn(s) "
++                f"({replayed_tokens} exact tokens)"
++            )
++            return torch.tensor([cur_ids], dtype=torch.long)
++    except Exception as e:
++        xlogger.debug(f"Exact-token turn cache replay skipped: {e}")
++
++    return None
+diff --git a/endpoints/core/router.py b/endpoints/core/router.py
+index ee322bb..5c1ae28 100644
+--- a/endpoints/core/router.py
++++ b/endpoints/core/router.py
+@@ -1,7 +1,9 @@
+ import asyncio
+ import os
+ import pathlib
++import time
+ from typing import Optional
++from pydantic import BaseModel
+ from common.multimodal import MultimodalEmbeddingWrapper
+ from fastapi import APIRouter, Depends, HTTPException, Request, Response
+ from fastapi.responses import JSONResponse
+@@ -438,6 +440,140 @@ async def unload_model():
+     await model.unload_model(skip_wait=True)
+ 
+ 
++class LendVramRequest(BaseModel):
++    mb: int = 3800
++    min_keep: int = 16
++
++
++def _cuda_vram_snapshot() -> dict:
++    try:
++        import torch
++        if torch.cuda.is_available():
++            free_b, total_b = torch.cuda.mem_get_info(0)
++            return {
++                "os_free_mb": round(free_b / (1024 * 1024), 1),
++                "os_total_mb": round(total_b / (1024 * 1024), 1),
++                "torch_alloc_mb": round(torch.cuda.memory_allocated(0) / (1024 * 1024), 1),
++                "torch_reserved_mb": round(torch.cuda.memory_reserved(0) / (1024 * 1024), 1),
++            }
++    except Exception:
++        pass
++    return {
++        "os_free_mb": 0.0,
++        "os_total_mb": 0.0,
++        "torch_alloc_mb": 0.0,
++        "torch_reserved_mb": 0.0,
++    }
++
++
++@router.post(
++    "/v1/model/vram/lend",
++    dependencies=[Depends(check_admin_key), Depends(check_model_container)],
++)
++@router.post(
++    "/v1/model/lend_vram",
++    dependencies=[Depends(check_admin_key), Depends(check_model_container)],
++)
++async def lend_vram_endpoint(req: Optional[LendVramRequest] = None):
++    """Temporarily lend GPU MoE hot-expert VRAM back to Windows OS without unloading model or #537 KV cache."""
++    c = model.container
++    exl_model = getattr(c, "model", None)
++    if exl_model is None or not hasattr(exl_model, "lend_vram"):
++        raise HTTPException(400, "Loaded backend does not support lend_vram.")
++    mb = req.mb if req is not None else 3800
++    min_keep = req.min_keep if req is not None else 16
++    t0 = time.perf_counter()
++    before = _cuda_vram_snapshot()
++    await c.load_lock.acquire()
++    try:
++        await c.wait_for_jobs()
++        freed = await asyncio.to_thread(exl_model.lend_vram, int(mb) * 1024 * 1024, int(min_keep))
++        if freed > 0:
++            c._manual_vram_lent = True
++    finally:
++        c.load_lock.release()
++        async with c.load_condition:
++            c.load_condition.notify_all()
++    after = _cuda_vram_snapshot()
++    lent_layers = sum(1 for m in exl_model if getattr(m, "_lent_state", None))
++    return {
++        "freed_bytes": int(freed),
++        "freed_mb": round(freed / (1024 * 1024), 1),
++        "os_free_before_mb": before["os_free_mb"],
++        "os_free_after_mb": after["os_free_mb"],
++        "os_real_gain_mb": round(after["os_free_mb"] - before["os_free_mb"], 1),
++        "lent_layers": lent_layers,
++        "elapsed_s": round(time.perf_counter() - t0, 3),
++        "torch_alloc_mb": after["torch_alloc_mb"],
++        "torch_reserved_mb": after["torch_reserved_mb"],
++    }
++
++
++@router.post(
++    "/v1/model/vram/reclaim",
++    dependencies=[Depends(check_admin_key), Depends(check_model_container)],
++)
++@router.post(
++    "/v1/model/reclaim_vram",
++    dependencies=[Depends(check_admin_key), Depends(check_model_container)],
++)
++async def reclaim_vram_endpoint():
++    """Reclaim previously lent GPU MoE hot-expert VRAM back onto GPU."""
++    c = model.container
++    exl_model = getattr(c, "model", None)
++    if exl_model is None or not hasattr(exl_model, "reclaim_vram"):
++        raise HTTPException(400, "Loaded backend does not support reclaim_vram.")
++    t0 = time.perf_counter()
++    before = _cuda_vram_snapshot()
++    await c.load_lock.acquire()
++    try:
++        await c.wait_for_jobs()
++        restored = await asyncio.to_thread(exl_model.reclaim_vram)
++        c._manual_vram_lent = False
++    finally:
++        c.load_lock.release()
++        async with c.load_condition:
++            c.load_condition.notify_all()
++    after = _cuda_vram_snapshot()
++    lent_layers = sum(1 for m in exl_model if getattr(m, "_lent_state", None))
++    return {
++        "restored_bytes": int(restored),
++        "restored_mb": round(restored / (1024 * 1024), 1),
++        "os_free_before_mb": before["os_free_mb"],
++        "os_free_after_mb": after["os_free_mb"],
++        "lent_layers": lent_layers,
++        "elapsed_s": round(time.perf_counter() - t0, 3),
++        "torch_alloc_mb": after["torch_alloc_mb"],
++        "torch_reserved_mb": after["torch_reserved_mb"],
++    }
++
++
++@router.get(
++    "/v1/model/vram/status",
++    dependencies=[Depends(check_model_container)],
++)
++@router.get(
++    "/v1/model/vram_status",
++    dependencies=[Depends(check_model_container)],
++)
++async def vram_status_endpoint():
++    """Inspect elastic GPU MoE VRAM lending state and live OS VRAM headroom."""
++    c = model.container
++    exl_model = getattr(c, "model", None)
++    snap = _cuda_vram_snapshot()
++    if exl_model is None or not hasattr(exl_model, "lend_vram"):
++        return {"supported": False, "manual_lent": False, "lent_layers": 0, **snap}
++    lent_layers = sum(1 for m in exl_model if getattr(m, "_lent_state", None))
++    split_layers = sum(1 for m in exl_model if getattr(m, "cpu_split_first", None) is not None)
++    return {
++        "supported": True,
++        "manual_lent": bool(getattr(c, "_manual_vram_lent", False)),
++        "lent_layers": lent_layers,
++        "total_split_layers": split_layers,
++        **snap,
++    }
++
++
+ @router.post("/v1/download", dependencies=[Depends(check_admin_key)])
+ async def download_model(request: Request, data: DownloadRequest) -> DownloadResponse:
+     """Downloads a model from HuggingFace."""
+diff --git a/endpoints/ui/static/status.js b/endpoints/ui/static/status.js
+index 297386a..eb4bc72 100644
+--- a/endpoints/ui/static/status.js
++++ b/endpoints/ui/static/status.js
+@@ -957,12 +957,35 @@ async function poll() {
+       const data = await (await api("/v1/status")).json();
+       const t = performance.now() / 1000;
+       const last = state.lastCounters;
++      const isPrefilling = (data.jobs || []).some(j => j.stage === "prefill" || j.stage === "resuming");
+       if (last && t > last.t) {
+         const dt = t - last.t;
++        const dPrefill = Math.max(data.prefilled_tokens - last.prefilled, 0);
++        let prefillRate = dPrefill / dt;
++        // Prefill reports in whole chunks (e.g. +4096 every ~3s), which otherwise plots
++        // as 8,000+ T/s spikes surrounded by zeros. Spread each chunk's delta evenly across
++        // the polling slots elapsed since prefill started / last chunk landed.
++        if (dPrefill > 0 && state.prefillSpanStart != null && t > state.prefillSpanStart) {
++          const spanDt = t - state.prefillSpanStart;
++          if (spanDt > dt * 1.2 && spanDt <= 30) {
++            prefillRate = dPrefill / spanDt;
++            for (let i = state.history.length - 1; i >= 0; i--) {
++              if (state.history[i].t <= state.prefillSpanStart) break;
++              if (state.history[i].prefill === 0) state.history[i].prefill = prefillRate;
++            }
++          }
++          state.prefillSpanStart = isPrefilling ? t : null;
++        } else if (dPrefill === 0) {
++          if (isPrefilling) {
++            if (state.prefillSpanStart == null) state.prefillSpanStart = last.t;
++          } else {
++            state.prefillSpanStart = null;
++          }
++        }
+         state.history.push({
+           t,
+           gen: Math.max(data.generated_tokens - last.generated, 0) / dt,
+-          prefill: Math.max(data.prefilled_tokens - last.prefilled, 0) / dt,
++          prefill: prefillRate,
+         });
+         while (state.history.length && t - state.history[0].t > HISTORY_SECONDS) state.history.shift();
+       }

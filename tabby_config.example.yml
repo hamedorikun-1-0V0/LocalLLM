@@ -1,0 +1,88 @@
+# 模板文件：setup.ps1 会把下面路径里的默认安装目录替换成你的实际目录，复制为 src\tabbyAPI\config.yml。
+# TabbyAPI configuration tuned for RTX 4070 Ti (12 GB) + i5-12400F (6C/12T) + 32 GB DDR4 + NVMe
+# Profile: Keep Vision + 256K Context + Low RAM Footprint (~40-46 T/s)
+# Model: komeijishiki/Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8
+
+network:
+  host: 127.0.0.1
+  port: 5000
+  disable_auth: false
+  allowed_origins: ["*"]
+  api_servers: ["OAI"]
+  sse_ping_interval: 15
+  web_ui: true
+
+logging:
+  log_prompt: false
+  log_generation_params: false
+  log_requests: false
+  log_live_status: true
+  log_timestamps: true
+  log_auth_keys: true
+
+model:
+  # Windows path without quotes (per TabbyAPI config spec)
+  model_dir: D:\LocalLLM\models
+  model_name: Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8
+  backend: exllamav3
+
+  # 256K context via tiered pinned-RAM QSA KV (PR #661: EXL3_QSA_KV_SYSMEM=1)
+  # "8,6" keeps 8-bit Keys + 6-bit Values for strong long-context recall
+  max_seq_len: 262144
+  cache_size: 262144
+  cache_mode: "8,6"
+  # Scans still compute in FP32; FP16 state halves GDN VRAM & checkpoint RAM
+  recurrent_state_fp32: false
+
+  # 86 hot experts in VRAM (ordered by saved expert_stats) + 170 cold experts in pageable CPU RAM
+  autosplit_reserve: [160]
+  cpu_moe_split_experts: 170
+  cpu_moe_threads: 6
+  cpu_moe_pinned_arena: false
+
+  # Stream both N-gram table (~20.8 GB) and 8-bit embed_tokens (~485 MiB) from NVMe on demand
+  ngram_ram: false
+  embed_stream_from_disk: true
+
+  chunk_size: 4096
+  output_chunking: true
+  max_batch_size: 1
+
+  # Keep Vision enabled (offloaded to RAM on demand)
+  vision: true
+  vision_offload: true
+
+  warmup: true
+  use_generation_config: true
+  template_vars_default:
+    preserve_thinking: true
+  reasoning: true
+  tool_format: auto
+
+draft_model:
+  draft_mode: mtp
+  draft_cache_mode: FP16
+  draft_num_tokens: 4
+  dynamic_draft: true
+  draft_confidence: 0.4
+  hybrid_draft_tokens: 12
+  sparse_draft_head: 0
+
+sampling:
+  override_preset: safe_defaults
+
+memory:
+  sysmem_recurrent_cache: 256
+  # Pageable under EXL3_QSA_KV_SYSMEM=1 (EXL3_CPU_CACHE_PAGEABLE=auto -> 0 MiB WDDM pinned quota);
+  # 512 MiB holds ~204 pages (~52K tokens) of 8,6 QSA KV for instant multi-session switching
+  sysmem_kv_cache: 512
+  disk_cache_dir: D:\LocalLLM\kv_disk_cache
+  disk_cache_size: 20480
+  disk_cache_flush_on_idle: true
+  disk_cache_checkpoint_interval: 4096
+  sysmem_multimodal_cache: 256
+  cuda_malloc_async: true
+
+developer:
+  unsafe_launch: false
+  realtime_process_priority: false

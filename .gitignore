@@ -1,0 +1,20 @@
+# 由 setup.ps1 拉取的上游源码
+src/
+
+# 运行环境与本机数据
+.venv/
+models/
+logs/
+tmp/
+kv_disk_cache/
+expert_stats/
+__pycache__/
+*.pyc
+
+# setup.ps1 根据模板生成的本机配置
+llama-swap.yaml
+llama-swap.exe
+
+# 编译产物（放到 GitHub Releases，不进仓库）
+*.pyd
+*.whl

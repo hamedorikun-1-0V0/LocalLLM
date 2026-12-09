@@ -1,0 +1,24 @@
+{
+  "_comment": "PolyStrata-style silent warm_start prefix cache config for run_tabby_managed.py. Set enabled=true and place your real fixed system prompt / pi Agent tool schema here so TabbyAPI pre-fills #537 prefix + disk cache on idle right after wakeup.",
+  "enabled": true,
+  "delay_sec": 2.5,
+  "idle_poll_sec": 1.5,
+  "health_timeout_sec": 240,
+  "prompts": [
+    {
+      "name": "default_cn_assistant_prefix",
+      "enabled": true,
+      "max_tokens": 1,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful, accurate, and concise assistant."
+        },
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ]
+    }
+  ]
+}
