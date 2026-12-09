@@ -38,6 +38,12 @@ $root = $PSScriptRoot
 $py = Join-Path $root ".venv\Scripts\python.exe"
 $srcDir = Join-Path $root "src\exllamav3"
 if (!(Test-Path $py)) { throw "Python venv not found: $py (run setup.ps1 first)" }
+# The final link.exe call lists every object file by absolute path; Windows caps a command line at
+# 32767 chars, so a long source path makes the link fail with "link.exe failed: None".
+if ($srcDir.Length -gt 40) {
+    Write-Warning "Source path is long ($($srcDir.Length) chars): $srcDir"
+    Write-Warning "If linking fails with 'link.exe failed: None', move this folder to a short path (e.g. D:\LocalLLM) or use: subst X: `"$root`""
+}
 # Default to Ada (RTX 40xx). Override e.g. `$env:TORCH_CUDA_ARCH_LIST="8.6"` for RTX 30xx.
 $arch = if ($env:TORCH_CUDA_ARCH_LIST) { $env:TORCH_CUDA_ARCH_LIST } else { "8.9" }
 

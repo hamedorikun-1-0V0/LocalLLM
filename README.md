@@ -48,7 +48,7 @@ warm_start_prompts.json     前缀预热内容
 
 ## 安装
 
-需要：Windows 10/11、NVIDIA 显卡、Python 3.12、Git、CUDA Toolkit 13.0、Visual Studio 2022（C++ 桌面开发）、LLVM（`scoop install llvm`，提供 clang-cl）、[llama-swap](https://github.com/mostlygeek/llama-swap)（`scoop install llama-swap`，或者把 `llama-swap.exe` 放到本目录）。
+需要：Windows 10/11、NVIDIA 显卡（RTX 30 / 40 / 50 系，驱动支持 CUDA 13）、Python 3.12、Git、[llama-swap](https://github.com/mostlygeek/llama-swap)（`scoop install llama-swap`，或者把 `llama-swap.exe` 放到本目录）。
 
 ```powershell
 git clone https://github.com/hamedorikun-1-0V0/LocalLLM.git
@@ -62,22 +62,36 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130
 .\.venv\Scripts\python -m pip install triton-windows
 .\.venv\Scripts\python -m pip install -r src\exllamav3\requirements.txt
-.\.venv\Scripts\python -m pip install -e src\tabbyAPI
 
-# 3. 编译打过补丁的 ExLlamaV3（默认编 RTX 40 系；30 系先设 $env:TORCH_CUDA_ARCH_LIST="8.6"）
+# 3. 安装打过补丁的 ExLlamaV3：从 Releases 下载预编译包
+.\.venv\Scripts\python -m pip install --no-deps exllamav3-1.7.1+localllm.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
+
+# 4. 安装 TabbyAPI
+.\.venv\Scripts\python -m pip install -e src\tabbyAPI
+```
+
+- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，只适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系。
+- 第 4 步装 TabbyAPI 时**不要**带 `[cu13]` 之类的 extra，否则会装上官方的 ExLlamaV3，覆盖掉补丁版本。
+
+### 自己编译（可选）
+
+环境不同、或者想改代码时，可以不用预编译包，自己编译。需要额外安装 CUDA Toolkit 13.0、Visual Studio 2022（C++ 桌面开发）、LLVM（`scoop install llvm`，提供 clang-cl），然后把第 3 步换成：
+
+```powershell
+# 默认只编 RTX 40 系；其他显卡先设置，例如 $env:TORCH_CUDA_ARCH_LIST="8.6"
 .\build_exllamav3.ps1
 ```
 
-注意第 2 步装 TabbyAPI 时**不要**带 `[cu13]` 之类的 extra，否则会装上官方的 ExLlamaV3 wheel，覆盖掉补丁版本。
+本目录要放在短路径下（比如 `D:\LocalLLM`）。链接时要把 200 多个目标文件的完整路径写进一条命令，路径太长会超过 Windows 命令行的长度上限，报 `link.exe failed: None`。
 
 ## 模型
 
-本仓库不包含模型。作者测试用的是：
+作者测试用的是：
 
-- 主模型：`Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8`
-- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw`
+- 主模型：`Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8`（需要自己下载，不在本仓库）
+- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw`，在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 下载。它是 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 用中文数据继续蒸馏后量化的版本（Apache-2.0），压缩包里有改动说明
 
-放到 `models\` 下。用别的模型时，改 `llama-swap.yaml` 里的 `useModelName`、`--draft-model-name` 和 `src\tabbyAPI\config.yml` 里的 `model_name`。
+都放到 `models\` 下。用别的模型时，改 `llama-swap.yaml` 里的 `useModelName`、`--draft-model-name` 和 `src\tabbyAPI\config.yml` 里的 `model_name`。
 
 ## 使用
 
@@ -98,7 +112,8 @@ py -3.12 -m venv .venv
 
 ## 许可证
 
-- 脚本、文档和 `patches/exllamav3.patch`：MIT（ExLlamaV3 本身为 MIT）
+- 脚本、文档、`patches/exllamav3.patch` 和预编译包：MIT（ExLlamaV3 本身为 MIT）
 - `patches/tabbyAPI.patch`：AGPL-3.0（与 TabbyAPI 相同）
+- Releases 里的草稿模型：Apache-2.0（与原模型相同）
 
 详见 [LICENSE](LICENSE)。
