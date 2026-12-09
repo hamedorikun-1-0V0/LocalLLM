@@ -15920,10 +15920,10 @@ index 2fa3fff4..890d0498 100644
          self.gen += 1
 diff --git a/tests/cache/test_qsa_sysmem.py b/tests/cache/test_qsa_sysmem.py
 new file mode 100644
-index 00000000..7111d1b0
+index 00000000..208f16b6
 --- /dev/null
 +++ b/tests/cache/test_qsa_sysmem.py
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,157 @@
 +"""
 +Unit tests for tiered pinned-RAM QSA KV cache (exllamav3/cache/qsa.py) and its interaction with
 +CPUPageCache and PageTable defrag rotation. No GPU or model weights required: stubs exllamav3_ext
@@ -16004,7 +16004,7 @@ index 00000000..7111d1b0
 +    import exllamav3.generator.cpu_cache as cc_mod
 +
 +    class FakeArena:
-+        def __init__(self, size, name = ""):
++        def __init__(self, size, name = "", pin = True):
 +            self.tensor = torch.zeros(size, dtype = torch.uint8)
 +            self.map = True
 +            self.pinned = False
@@ -16048,14 +16048,15 @@ index 00000000..7111d1b0
 +    layer._page_written_end[9] = 6
 +    layer.slot_dirty[slot] = True
 +
-+    # Simulate PageTable.defrag() sequence: flush dirty -> clear_hot_slots_keep_tail -> rotate_sysmem_meta
++    # Simulate PageTable.defrag() sequence: flush dirty -> invalidate_all_hot_pages(clear_tail = False)
++    # -> rotate_raw_k_tails
 +    assert layer.flush_all_dirty_to_cpu(non_blocking = False)
 +    assert layer._raw_k_tail_block[9] == 4
-+    layer.clear_hot_slots_keep_tail()
++    layer.invalidate_all_hot_pages(clear_tail = False)
 +
 +    # Rotate page 9 -> page 2 (swap via temp -1: dst -1 <- 9, 9 <- 2, 2 <- -1)
 +    rotations = [-1, 9, 9, 2, 2, -1]
-+    layer.rotate_sysmem_meta(rotations)
++    layer.rotate_raw_k_tails(rotations)
 +
 +    assert layer._page_written_end[2] == 6
 +    assert layer._raw_k_tail_block[2] == 4
@@ -16080,6 +16081,66 @@ index 00000000..7111d1b0
 +    assert int(kv_bt[0, 10].item()) >= 0
 +    # At least one middle page outside sink (0..1) and recent should be cold-encoded < 0
 +    assert any(int(kv_bt[0, p].item()) == (-1 - p) for p in range(10))
+diff --git a/tests/kernels/attention/test_qsa_pool_update.py b/tests/kernels/attention/test_qsa_pool_update.py
+index 6585f40c..80fb6a49 100644
+--- a/tests/kernels/attention/test_qsa_pool_update.py
++++ b/tests/kernels/attention/test_qsa_pool_update.py
+@@ -56,8 +56,10 @@ def test_qsa_pool_update(device, D, R, P):
+     seqlens = torch.tensor(prior, dtype = torch.int32, device = device)
+ 
+     with torch.cuda.device(device):
++        # Dense layout: the raw plane shares the pool's block table (the sysmem hot-slot table only differs
++        # when EXL3_QSA_KV_SYSMEM keeps raw keys in a smaller hot pool)
+         _qsa_pool_update_kernel[(bsz, append // P + 1)](
+-            raw_plane, pool_plane, w, inv_freq, bt, seqlens, pages, append,
++            raw_plane, pool_plane, w, inv_freq, bt, bt, seqlens, pages, pages, append,
+             page_size = PAGE_SIZE, P = P, D = D, ROPE_R = R, attn_factor = 1.0, eps = EPS, MAXPOOLS = 1,
+         )
+ 
+diff --git a/tests/kernels/hyperconnections/test_gr_mix_tiled_slices.py b/tests/kernels/hyperconnections/test_gr_mix_tiled_slices.py
+index 62d04d5f..4110e221 100644
+--- a/tests/kernels/hyperconnections/test_gr_mix_tiled_slices.py
++++ b/tests/kernels/hyperconnections/test_gr_mix_tiled_slices.py
+@@ -54,11 +54,16 @@ def make_site(device, D, rank, use_combine, seed = 0):
+     return m
+ 
+ 
++def _mpad(m):
++    # proj_h holds exactly proj_m rows (no zero padding kept resident); the tiled tables pad to a multiple of 64
++    return -(-m.proj_m // 64) * 64
++
++
+ def _run(m, s3, S_ws, fill = None):
+     """gr_mix_tiled with S_ws-slice partial workspaces (sentinel-filled if fill is given)"""
+     R, H, D = s3.shape
+     dev = s3.device
+-    Mpad = m.proj_h.shape[0]
++    Mpad = _mpad(m)
+     Rpad = -(-R // 64) * 64
+     ws = lambda shape, dtype: torch.empty(shape, dtype = dtype, device = dev)
+     proj_i8, proj_sb, up_i8, up_sb = m._tiled_tables(ws)
+@@ -82,7 +87,7 @@ def test_slices_size_the_workspace(device, D, rank, use_combine, R):
+     m = make_site(device, D, rank, use_combine)
+     torch.manual_seed(R)
+     x = torch.randn(R, 4, D, device = device) * 3.0
+-    S = ext.gr_mix_tiled_slices(R, D, m.proj_h.shape[0])
++    S = ext.gr_mix_tiled_slices(R, D, _mpad(m))
+ 
+     post, mixed, _, _ = _run(m, x, S)
+     ref_post, ref_mixed = m._mix_ref(x.view(1, R, 4, D))
+@@ -113,10 +118,10 @@ def test_tiled_empty_rows(device):
+     D, rank = 256, 64
+     m = make_site(device, D, rank, True)
+     s3 = torch.empty((0, 4, D), device = device)
+-    S = ext.gr_mix_tiled_slices(0, D, m.proj_h.shape[0])
++    S = ext.gr_mix_tiled_slices(0, D, _mpad(m))
+     ws = lambda shape, dtype: torch.empty(shape, dtype = dtype, device = device)
+     proj_i8, proj_sb, up_i8, up_sb = m._tiled_tables(ws)
+-    Mpad = m.proj_h.shape[0]
++    Mpad = _mpad(m)
+     pbuf = torch.full((64,), 7.0, device = device)
+     mbuf = torch.full((64,), 7.0, dtype = torch.half, device = device)
+     ext.gr_mix_tiled(s3, m.w_h, proj_i8, proj_sb, up_i8, up_sb, m.rms_eps, m.proj_m, ws((S, 0, Mpad), torch.float),
 diff --git a/tests/modules/embedding/test_row_table_cache.py b/tests/modules/embedding/test_row_table_cache.py
 new file mode 100644
 index 00000000..e791eb62
@@ -16311,6 +16372,86 @@ index 00000000..e791eb62
 +        gather_rows(table, torch.tensor([0, ROWS + 1]))
 +    assert caught.value is first
 +    assert not gather.jobs and gather.waited == [1, 2]
+diff --git a/tests/modules/hyperconnections/test_gated_residual.py b/tests/modules/hyperconnections/test_gated_residual.py
+index fda67eba..d3ac73f8 100644
+--- a/tests/modules/hyperconnections/test_gated_residual.py
++++ b/tests/modules/hyperconnections/test_gated_residual.py
+@@ -176,10 +176,13 @@ def test_tiled_tables_match_stored(device):
+ 
+     a = m._tiled_tables(ws)
+     b = m._tiled_tables(ws)
+-    Mpad = m.proj_h.shape[0]
++    # proj_h holds exactly proj_m rows; the tables are derived from it zero-padded to a multiple of 64
++    Mpad = -(-m.proj_m // 64) * 64
++    proj_pad = torch.zeros((Mpad, 4 * 1024), dtype = torch.half, device = device)
++    proj_pad[: m.proj_m].copy_(m.proj_h)
+     ref_i8 = torch.empty((2, Mpad, 4 * 1024), dtype = torch.int8, device = device)
+     ref_sb = torch.empty((Mpad,), dtype = torch.float, device = device)
+-    ext.det_quant_weight(m.proj_h, ref_i8, ref_sb)
++    ext.det_quant_weight(proj_pad, ref_i8, ref_sb)
+     up_i8 = torch.empty((2, 4 * 1024, 320), dtype = torch.int8, device = device)
+     up_sb = torch.empty((4 * 1024,), dtype = torch.float, device = device)
+     ext.det_quant_weight(m.up_h, up_i8, up_sb)
+diff --git a/tests/moe_cpu/test_tier_dispatch.py b/tests/moe_cpu/test_tier_dispatch.py
+index 680cbc53..549babd8 100644
+--- a/tests/moe_cpu/test_tier_dispatch.py
++++ b/tests/moe_cpu/test_tier_dispatch.py
+@@ -36,6 +36,15 @@ def _query_startup_state():
+     }
+ 
+ 
++def _heuristic_tier(supported):
++    # heuristic_isa() ranks the non-split-K tiers only (split-K variants are picked by the auto benchmark or an
++    # explicit pin), so on AVX-VNNI hosts without AVX-512 it is avx_vnni even though avx_vnni_sk sorts last
++    for t in ("vbmi", "vnni", "bw", "avx_vnni", "avx2", "scalar"):
++        if t in supported:
++            return t
++    return "scalar"
++
++
+ def _select_and_lock_check():
+     from exllamav3.ext import exllamav3_ext as ext
+     supported = ext.exl3_moe_cpu_supported_tiers()
+@@ -65,7 +74,7 @@ def _select_and_lock_check():
+ 
+     # Reset to heuristic
+     ext.exl3_moe_cpu_select_tier("heuristic")
+-    assert ext.exl3_moe_cpu_active_tier() == supported[-1]
++    assert ext.exl3_moe_cpu_active_tier() == _heuristic_tier(supported)
+ 
+     # Live-layer guard: registering a layer blocks tier changes and benchmarking until freed
+     hid, inter = 256, 256
+@@ -121,12 +130,12 @@ def test_env_tier_modes():
+     # Default: tier_mode == "auto", active starts at heuristic
+     base = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "", "EXL3_MOE_CPU_MAX_ISA": ""})
+     assert base["tier_mode"] == "auto"
+-    assert base["active"] == base["supported"][-1]
++    assert base["active"] == _heuristic_tier(base["supported"])
+ 
+     # EXL3_MOE_CPU_TIER=heuristic
+     heur = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "heuristic", "EXL3_MOE_CPU_MAX_ISA": ""})
+     assert heur["tier_mode"] == "heuristic"
+-    assert heur["active"] == base["supported"][-1]
++    assert heur["active"] == _heuristic_tier(base["supported"])
+ 
+     # EXL3_MOE_CPU_TIER=scalar pins scalar
+     sc = run_isolated(_query_startup_state, env = {"EXL3_MOE_CPU_TIER": "scalar", "EXL3_MOE_CPU_MAX_ISA": ""})
+@@ -199,6 +208,7 @@ def _parent_child_auto_handshake(tmp_dir: str):
+     host.stage_threads = 1
+     host.pinned = False
+     host.component = "text"
++    host.inprocess = False          # exercise the subprocess worker (EXL3_MOE_INPROCESS=1 runs it on a thread)
+ 
+     t0 = time.perf_counter()
+     host._spawn()
+@@ -225,6 +235,7 @@ def _parent_child_auto_handshake(tmp_dir: str):
+     host2.stage_threads = 1
+     host2.pinned = False
+     host2.component = "mtp"
++    host2.inprocess = False
+     host2._spawn()
+     host2._ensure_tier((1024, 512, 4.0))
+     assert mch._RESOLVED_TIER == resolved
 diff --git a/tests/test_draft_confidence_reach_cut.py b/tests/test_draft_confidence_reach_cut.py
 new file mode 100644
 index 00000000..210281ca
