@@ -2,22 +2,21 @@
 
 在 12GB 显卡 + 32GB 内存的 Windows 电脑上本地运行 Qwen4-35B-A3B（MoE）的一套改造：
 
-- 给 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 和 [TabbyAPI](https://github.com/theroyallab/tabbyAPI) 打的补丁，主要针对 CPU/GPU 混合 MoE、投机解码、256K 长上下文和 Windows WDDM 的显存/内存限制
+- 给 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 和 [TabbyAPI](https://github.com/theroyallab/tabbyAPI) 打的补丁，覆盖 CPU/GPU 混合 MoE、投机解码、256K～512K 长上下文、非严格前缀缓存拼接（RelayCaching）、弹性借显存 16K 巨块预填、Win32 无缓冲模型加载、自适应动态换槽与 Windows WDDM 显存/内存治理
 - 一个托盘程序和 [llama-swap](https://github.com/mostlygeek/llama-swap) 配置：平时不占显存，收到请求自动加载，闲置自动卸载
 
 > Unofficial patches for ExLlamaV3 and TabbyAPI, tuned for running large MoE models on a single 12 GB GPU under Windows. Not affiliated with the upstream projects — please do not report issues from this patch set upstream.
 
-改了什么、每个开关的作用和实测数字，见 **[FEATURES.md](FEATURES.md)**。
+改了什么、每个开关的作用、实测数字以及尝试过但未采用的避坑清单，见 **[FEATURES.md](FEATURES.md)**。
 
-作者机器上的大致速度（RTX 4070 Ti 12GB、i5-12400F、32GB DDR4）：
+作者机器上的大致速度（RTX 4070 Ti 12GB、i5-12400F、32GB DDR4，当前实测 PCIe 4.0 x4）：
 
-| 档位 | 显存 / 内存 | 解码速度 |
+| 档位 | 上下文与显存 / 内存 | 实测表现 |
 | --- | --- | --- |
-| 旗舰（DFlash2 草稿） | 12GB 显卡，余约 2.1G | T=0 约 107 T/s，T=0.7 约 93 T/s |
-| 游戏共存 | 约 6.8G 显存 | 约 33～40 T/s |
-| 最省 | 约 5.9G 显存 / 约 6G 内存 | 约 21 T/s |
-
-64K 上下文冷启动预填约 3,380 T/s。
+| 旗舰原精（`qwen4-dflash`） | 256K，`8,6` KV，12GB 显卡余约 2.2G | T=0 约 107 T/s，T=0.7 约 93 T/s；64K 冷预填约 3,400～3,865 T/s |
+| 512K 超长文档（`qwen4-dflash-512k`） | 512K，`4,4` KV（满窗 2.81G 锁页） | >=48K 自动借显存走 16K 预填（约 3,100～3,400 T/s），修改 System Prompt 走 RelayCaching 提速 18× |
+| 游戏共存（`qwen4-eco`） | 128K，约 6.5G 显存 / 7.8G 内存 | 约 33～40 T/s |
+| 极限双省（`qwen4-mini`） | 128K，约 5.6G 显存 / 5.5G 内存 | 约 21 T/s |
 
 ---
 
@@ -28,7 +27,7 @@ patches/exllamav3.patch     ExLlamaV3 补丁
 patches/tabbyAPI.patch      TabbyAPI 补丁
 setup.ps1                   拉取上游源码、打补丁、生成配置
 build_exllamav3.ps1         编译 ExLlamaV3
-llama-swap.example.yaml     llama-swap 配置模板（6 个档位）
+llama-swap.example.yaml     llama-swap 配置模板（7 个公开可运行档位）
 tabby_config.example.yml    TabbyAPI 配置模板
 LocalLLM_Tray.ps1           托盘程序
 本地LLM开关.vbs              无窗口启动托盘
@@ -41,7 +40,7 @@ warm_start_prompts.json     前缀预热内容
 
 | 项目 | 基线提交 |
 | --- | --- |
-| ExLlamaV3 | [`e900f844`](https://github.com/turboderp-org/exllamav3/commit/e900f844f13616e818d686e6703232f64e9fdde9)（dev 分支，v1.7.1 之后） |
+| ExLlamaV3 | [`e900f844`](https://github.com/turboderp-org/exllamav3/commit/e900f844f13616e818d686e6703232f64e9fdde9)（dev 分支，v1.7.1 之后；已挑选合入至 v1.7.2 后的关键修复与优化） |
 | TabbyAPI | [`5a9afb1`](https://github.com/theroyallab/tabbyAPI/commit/5a9afb1620734c22aeb46af86cdd6642ea7fa970)（main 分支） |
 
 补丁要打在这两个提交上。上游更新后不保证还能直接打上去。
@@ -63,14 +62,14 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install triton-windows
 .\.venv\Scripts\python -m pip install -r src\exllamav3\requirements.txt
 
-# 3. 安装打过补丁的 ExLlamaV3：从 Releases 下载预编译包
-.\.venv\Scripts\python -m pip install --no-deps exllamav3-1.7.1+localllm.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
+# 3. 安装打过补丁的 ExLlamaV3：从 Releases 下载最新版预编译包
+.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm020.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
 
 # 4. 安装 TabbyAPI
 .\.venv\Scripts\python -m pip install -e src\tabbyAPI
 ```
 
-- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，只适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系。
+- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系。**从 v0.1.0 升级到 v0.2.0 时必须重新安装新 wheel**（本版包含 10 余个 C++/CUDA 源文件更新）。
 - 第 4 步装 TabbyAPI 时**不要**带 `[cu13]` 之类的 extra，否则会装上官方的 ExLlamaV3，覆盖掉补丁版本。
 
 ### 自己编译（可选）
@@ -86,29 +85,30 @@ py -3.12 -m venv .venv
 
 ## 模型
 
-作者测试用的是：
+配置模板默认使用公开可下载的模型：
 
-- 主模型：`Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8`（需要自己下载，不在本仓库）
-- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw`，在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 下载。它是 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 用中文数据继续蒸馏后量化的版本（Apache-2.0），压缩包里有改动说明
+- 主模型：`Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8`（需自行下载，不在本仓库）
+- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw`，在 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 下载。它是 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 用中文数据继续蒸馏后量化的版本（Apache-2.0），压缩包内含改动说明
 
-都放到 `models\` 下。用别的模型时，改 `llama-swap.yaml` 里的 `useModelName`、`--draft-model-name` 和 `src\tabbyAPI\config.yml` 里的 `model_name`。
+将模型目录放到 `models\` 下。若改用其他模型或自行二次压制的轻量化模型（见 `FEATURES.md` 中的保浅压深 `LOD-K3` 思路），修改 `llama-swap.yaml` 中的 `useModelName`、`--cpu-moe-split-experts` 与 `src\tabbyAPI\config.yml` 中的 `model_name` 即可。
 
 ## 使用
 
 双击 `本地LLM开关.vbs`，右下角出现托盘图标。
 
-- OpenAI 兼容接口：`http://127.0.0.1:5000/v1`，模型名填 `qwen4-dflash`、`qwen4-256k` 等（见 `llama-swap.yaml`）
+- OpenAI 兼容接口：`http://127.0.0.1:5000/v1`，模型名填 `qwen4-dflash`、`qwen4-dflash-512k`、`qwen4-256k` 等（见 `llama-swap.yaml`）
 - 第一次请求会自动加载模型（二三十秒），10 分钟没有请求自动卸载
 - 右键菜单可以手动切换档位、卸载、暂停自动加载、设置开机启动
 
-**`llama-swap.yaml` 里的参数是按作者机器调的**（`--cpu-moe-split-experts`、`EXL3_MOE_PINNED_MAX_MIB`、QSA 页数等）。显存或内存不同的话，先从“游戏共存”或“最省”档开始，再慢慢放宽。
+**`llama-swap.yaml` 里的参数是按作者机器调的**（`--cpu-moe-split-experts`、`EXL3_MOE_PINNED_MAX_MIB`、QSA 页数等）。显存或内存不同的话，先从 `qwen4-eco` 或 `qwen4-mini` 档开始，再逐步放宽。专家热度档案会在使用过程中自动积累，首次启动未预热时速度略低于稳态。
 
 ## 致谢
 
-补丁里除了作者自己的改动，还合入了以下尚未进入上游的 PR，感谢原作者：
+补丁里除了作者自己的改动，还合入或借鉴了以下上游提交、社区 PR 与开源研究，感谢原作者：
 
-- ExLlamaV3：#641（Jean-David Rioux）、#660 / #661 / #672 / #674 / #684（Komeiji-Shiki）、#690（Heitor Felipe Soares Silva），以及 #490、#622、#623、#667、#712
-- TabbyAPI：#537（Komeiji-Shiki）、#538
+- **ExLlamaV3 社区 PR 与上游提交**：`#641`（Jean-David Rioux）、`#660 / #661 / #672 / #674 / #684`（Komeiji-Shiki）、`#690`（Heitor Felipe Soares Silva），`#490 / #622 / #623 / #667 / #712`，以及上游 `f5dd6322`（Tensor Core 2D Hadamard）、`77fd6526`（MoE 空行竞态修复）、`5487ef0e`（C++ 4-way TinyLFU `NgramRowCache`）、`2d476039`
+- **TabbyAPI 社区 PR**：`#537`（Komeiji-Shiki）、`#538`
+- **跨项目启发**：[Creeper-of-Fire/llama-moe-tiering](https://github.com/Creeper-of-Fire/llama-moe-tiering)（Win32 `FILE_FLAG_NO_BUFFERING` 无缓冲直读与会话局部热专家思路）
 
 ## 许可证
 

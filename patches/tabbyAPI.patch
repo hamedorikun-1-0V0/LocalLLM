@@ -828,7 +828,7 @@ index 0000000..c05ff19
 +
 +    return None
 diff --git a/endpoints/core/router.py b/endpoints/core/router.py
-index ee322bb..5c1ae28 100644
+index ee322bb..7af3aff 100644
 --- a/endpoints/core/router.py
 +++ b/endpoints/core/router.py
 @@ -1,7 +1,9 @@
@@ -841,7 +841,7 @@ index ee322bb..5c1ae28 100644
  from common.multimodal import MultimodalEmbeddingWrapper
  from fastapi import APIRouter, Depends, HTTPException, Request, Response
  from fastapi.responses import JSONResponse
-@@ -438,6 +440,140 @@ async def unload_model():
+@@ -438,6 +440,150 @@ async def unload_model():
      await model.unload_model(skip_wait=True)
  
  
@@ -970,11 +970,21 @@ index ee322bb..5c1ae28 100644
 +        return {"supported": False, "manual_lent": False, "lent_layers": 0, **snap}
 +    lent_layers = sum(1 for m in exl_model if getattr(m, "_lent_state", None))
 +    split_layers = sum(1 for m in exl_model if getattr(m, "cpu_split_first", None) is not None)
++    gen = getattr(getattr(c, "generator", None), "generator", None) or getattr(c, "generator", None)
++    elastic_prefill = {
++        "enabled": bool(getattr(gen, "prefill_elastic_jumbo", False)),
++        "active": bool(getattr(gen, "_elastic_prefill_active", False)),
++        "enter_count": int(getattr(gen, "_elastic_prefill_enter_count", 0)),
++        "exit_count": int(getattr(gen, "_elastic_prefill_exit_count", 0)),
++        "last_reason": str(getattr(gen, "_elastic_prefill_last_reason", "")),
++        "last_chunk": int(getattr(gen, "_elastic_prefill_last_chunk", 0)),
++    }
 +    return {
 +        "supported": True,
 +        "manual_lent": bool(getattr(c, "_manual_vram_lent", False)),
 +        "lent_layers": lent_layers,
 +        "total_split_layers": split_layers,
++        "elastic_prefill": elastic_prefill,
 +        **snap,
 +    }
 +
