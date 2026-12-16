@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $src | Out-Null
 
 $repos = @(
     @{ Name = "exllamav3"; Url = "https://github.com/turboderp-org/exllamav3.git"; Base = "e900f844f13616e818d686e6703232f64e9fdde9" },
-    @{ Name = "tabbyAPI";  Url = "https://github.com/theroyallab/tabbyAPI.git";    Base = "5a9afb1620734c22aeb46af86cdd6642ea7fa970" }
+    @{ Name = "tabbyAPI";  Url = "https://github.com/theroyallab/tabbyAPI.git";    Base = "9c601088440e225979cc217473a767878beb024b" }
 )
 
 foreach ($r in $repos) {

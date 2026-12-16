@@ -307,20 +307,22 @@ $miStatus.Enabled = $false
 $miRes = New-Object System.Windows.Forms.ToolStripMenuItem("显卡/内存：读取中...")
 $miRes.Enabled = $false
 
-$miLoad256k       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：主力全能 (256K + 原生MTP · 进程内 ~70-83 T/s)")
-$miLoadDFlash     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极速代码 (256K + DFlash2 · 进程内 ~103 T/s)")
-$miLoadDFlashLite = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：省内存代码 (256K + DFlash2 + ColdPool · ~11.7G / ~92 T/s)")
+$miLoad256k       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：主力全能 (256K + 原生MTP · 进程内)")
+$miLoadDFlash     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极速全能 (256K + DFlash2 + 提案头 · T=1.0 110+ T/s)")
+$miLoadDFlashLite = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：省内存极速 (256K + DFlash2 + ColdPool · ~11G 内存)")
 $miLoadLite       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极轻省内存 (128K + ColdPool · 仅 ~8.2G 内存)")
-$miLoadEco        = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：双省游戏共存 (128K · ~6.8G 显存 / ~8.8G 内存 · ~33 T/s)")
-$miLoadMini       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：双料极限省电 (128K · ~5.9G 显存 / ~6.2G 内存 · ~21 T/s)")
+$miLoadEco        = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：双省游戏共存 (128K · ~6.5G 显存 / ~7.8G 内存)")
+$miLoadMini       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：双料极限省电 (128K · ~5.6G 显存 / ~5.5G 内存)")
 $miUnload   = New-Object System.Windows.Forms.ToolStripMenuItem("一键卸载释放显存 (回到 0 占用待机)")
 
 $miPause = New-Object System.Windows.Forms.ToolStripMenuItem("游戏免打扰：暂停自动唤醒")
 $miPause.CheckOnClick = $false
 
-$miSwapUI  = New-Object System.Windows.Forms.ToolStripMenuItem("打开控制台网页 (llama-swap UI)")
-$miTabbyUI = New-Object System.Windows.Forms.ToolStripMenuItem("打开聊天网页 (TabbyAPI WebUI)")
-$miOpenDir = New-Object System.Windows.Forms.ToolStripMenuItem("打开本地模型目录 ($($script:BaseDir))")
+$miSwapUI      = New-Object System.Windows.Forms.ToolStripMenuItem("打开控制台网页 (llama-swap UI)")
+$miTabbyUI     = New-Object System.Windows.Forms.ToolStripMenuItem("打开聊天网页 (TabbyAPI WebUI)")
+$miTabbyStatus = New-Object System.Windows.Forms.ToolStripMenuItem("打开当前档位监控页 (Tabby 状态页 · 未加载)")
+$miTabbyStatus.Enabled = $false
+$miOpenDir     = New-Object System.Windows.Forms.ToolStripMenuItem("打开本地模型目录 ($($script:BaseDir))")
 
 $miAutoStart = New-Object System.Windows.Forms.ToolStripMenuItem("开机静默挂托盘（默认不加载模型）")
 $miAutoStart.Checked = Test-AutoStartEnabled
@@ -342,6 +344,7 @@ $miExit = New-Object System.Windows.Forms.ToolStripMenuItem("彻底退出（释�
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 [void]$menu.Items.Add($miSwapUI)
 [void]$menu.Items.Add($miTabbyUI)
+[void]$menu.Items.Add($miTabbyStatus)
 [void]$menu.Items.Add($miOpenDir)
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 [void]$menu.Items.Add($miAutoStart)
@@ -451,6 +454,11 @@ function Update-TrayVisuals {
     $miLoadMini.Enabled       = $canAct -and ($st.RunningModel -ne "qwen4-mini")
     $miUnload.Enabled     = $canAct -and ($st.RunningModel -ne "")
     $miPause.Enabled    = $canAct
+
+    # Tabby status page lives inside the TabbyAPI process (port changes per model)
+    $statusReady = ($st.RunningState -eq "ready") -and [bool]$st.RunningProxy
+    $miTabbyStatus.Enabled = $statusReady
+    $miTabbyStatus.Text = if ($statusReady) { "打开当前档位监控页 (Tabby 状态页 · $($st.RunningModel))" } else { "打开当前档位监控页 (Tabby 状态页 · 模型未就绪)" }
 }
 
 # --- Async Background Action Runner (never blocks WinForms UI thread) ---
@@ -459,7 +467,8 @@ function Start-BgAction {
         [string]$BusyLabel,
         [scriptblock]$WorkScript,
         [object[]]$ArgumentList = @(),
-        [scriptblock]$OnComplete = $null
+        [scriptblock]$OnComplete = $null,
+        [hashtable]$Context = @{}
     )
     if ($script:State.BusyAction) { return }
     $script:State.BusyAction = $true
@@ -475,12 +484,21 @@ function Start-BgAction {
     $asyncResult = $ps.BeginInvoke()
 
     # Use a lightweight WinForms timer to collect completion on the UI thread cleanly
+    # NOTE: do NOT use .GetNewClosure() here: inside a closure $script:State resolves to $null
+    # (closure gets its own dynamic module scope), which caused the
+    # "property 'BusyAction' cannot be found" .NET crash dialog. Pass per-call data via Tag instead.
     $watcher = New-Object System.Windows.Forms.Timer
     $watcher.Interval = 200
+    $watcher.Tag = @{ Ps = $ps; Async = $asyncResult; OnComplete = $OnComplete; Context = $Context }
     $watcher.Add_Tick({
+        param($sender, $e)
+        $tag = $sender.Tag
+        $ps = $tag.Ps
+        $asyncResult = $tag.Async
+        $OnComplete = $tag.OnComplete
         if ($asyncResult.IsCompleted) {
-            $watcher.Stop()
-            $watcher.Dispose()
+            $sender.Stop()
+            $sender.Dispose()
             $res = $null
             $errMsg = ""
             try {
@@ -497,11 +515,11 @@ function Start-BgAction {
             $script:State.BusyAction = $false
             $script:State.BusyLabel  = ""
             if ($OnComplete) {
-                & $OnComplete $res $errMsg
+                try { & $OnComplete $res $errMsg $tag.Context } catch {}
             }
             Trigger-StatusPoll
         }
-    }.GetNewClosure())
+    })
     $watcher.Start()
 }
 
@@ -564,10 +582,14 @@ function Trigger-StatusPoll {
     $ar = $ps.BeginInvoke()
     $pollWaiter = New-Object System.Windows.Forms.Timer
     $pollWaiter.Interval = 150
+    $pollWaiter.Tag = @{ Ps = $ps; Async = $ar }
     $pollWaiter.Add_Tick({
+        param($sender, $e)
+        $ps = $sender.Tag.Ps
+        $ar = $sender.Tag.Async
         if ($ar.IsCompleted) {
-            $pollWaiter.Stop()
-            $pollWaiter.Dispose()
+            $sender.Stop()
+            $sender.Dispose()
             try {
                 $data = $ps.EndInvoke($ar) | Select-Object -First 1
                 if ($data) {
@@ -592,7 +614,7 @@ function Trigger-StatusPoll {
 
             Update-TrayVisuals
         }
-    }.GetNewClosure())
+    })
     $pollWaiter.Start()
 }
 
@@ -634,8 +656,10 @@ function Invoke-WakeModel {
             $proxyUrl = [string]$obj.running[0].proxy
         }
         return @{ Ok = ($code -eq 200); ProxyUrl = $proxyUrl }
-    } -OnComplete {
-        param($res, $err)
+    } -Context @{ FriendlyName = $FriendlyName; OpenChatWhenReady = $OpenChatWhenReady } -OnComplete {
+        param($res, $err, $ctx)
+        $FriendlyName = $ctx.FriendlyName
+        $OpenChatWhenReady = $ctx.OpenChatWhenReady
         $item = $res | Select-Object -First 1
         if ($item -and $item.Ok) {
             $script:State.Paused = $false
@@ -647,7 +671,7 @@ function Invoke-WakeModel {
             $msg = if ($err) { $err } else { "加载超时或资源不足，建议改试省显存保底档，或查看日志 $($script:LogErr)" }
             Show-Balloon -Title "唤醒失败" -Message $msg -Icon ([System.Windows.Forms.ToolTipIcon]::Warning)
         }
-    }.GetNewClosure()
+    }
 }
 
 # --- Wire Up Menu Events ---
@@ -707,8 +731,9 @@ $miPause.Add_Click({
         $resp = $req.GetResponse()
         $resp.Close()
         return $true
-    } -OnComplete {
-        param($res, $err)
+    } -Context @{ WantPause = $wantPause } -OnComplete {
+        param($res, $err, $ctx)
+        $wantPause = [bool]$ctx.WantPause
         if (-not $err) {
             $script:State.Paused = $wantPause
             if ($wantPause) {
@@ -719,7 +744,7 @@ $miPause.Add_Click({
         } else {
             Show-Balloon -Title "切换失败" -Message $err -Icon ([System.Windows.Forms.ToolTipIcon]::Warning)
         }
-    }.GetNewClosure()
+    }
 })
 
 $miSwapUI.Add_Click({
@@ -743,6 +768,14 @@ $miTabbyUI.Add_Click({
         } elseif ($ans -eq [System.Windows.Forms.DialogResult]::No) {
             Invoke-WakeModel -ModelId "qwen4-lite" -FriendlyName "极轻省内存 (128K + ColdPool + MTP)" -OpenChatWhenReady $true
         }
+    }
+})
+
+$miTabbyStatus.Add_Click({
+    if ($script:State.RunningState -eq "ready" -and $script:State.RunningProxy) {
+        try { Start-Process "$($script:State.RunningProxy)/ui/status.html" } catch {}
+    } else {
+        Show-Balloon -Title "模型未就绪" -Message "状态页由 TabbyAPI 进程提供，请先唤醒任一档位再打开。"
     }
 })
 

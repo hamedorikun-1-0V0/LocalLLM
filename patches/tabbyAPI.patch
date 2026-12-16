@@ -1,16 +1,82 @@
 diff --git a/backends/exllamav3/model.py b/backends/exllamav3/model.py
-index a7400b3..c6c42fc 100644
+index 0ffd17c..7873a99 100644
 --- a/backends/exllamav3/model.py
 +++ b/backends/exllamav3/model.py
-@@ -2,6 +2,7 @@ import asyncio
- from collections import OrderedDict
+@@ -3,6 +3,7 @@ from collections import OrderedDict
  from dataclasses import dataclass
  import gc
+ import inspect
 +import os
  import pathlib
  import re
  import time
-@@ -423,14 +424,27 @@ class ExllamaV3Container:
+@@ -18,12 +19,14 @@ from typing import (
+     Optional,
+ )
+ from exllamav3.constants import PAGE_SIZE
++from exllamav3.model.lora import LoRA
+ from exllamav3 import (
+     AsyncGenerator,
+     AsyncJob,
+     Cache,
+     Config,
+     Generator,
++    Job,
+     Model,
+     Tokenizer,
+ )
+@@ -146,6 +149,18 @@ class JobPhases:
+         )
+ 
+ 
++@dataclass
++class LoadedLora:
++    """
++    A LoRA applied to the model. The requested name and scaling are kept
++    because LoRA.lora_scaling is the effective factor (alpha and rank folded in).
++    """
++
++    name: str
++    scaling: float
++    lora: LoRA
++
++
+ def reasoning_tag_conflicts(end_tag: Optional[str], strings: list) -> List[str]:
+     """
+     Stop strings and banned strings that contain the end-of-reasoning tag.
+@@ -179,6 +194,15 @@ def engine_supports_sparse_kv_sysmem() -> bool:
+     return "sysmem_num_layers" in inspect.signature(Cache.__init__).parameters
+ 
+ 
++def engine_supports_cache_salt() -> bool:
++    """
++    Whether the installed engine's Job.__init__ accepts cache_salt for
++    per-tenant prefix cache isolation.
++    """
++
++    return "cache_salt" in inspect.signature(Job.__init__).parameters
++
++
+ def disk_cache_kwargs(memory_config) -> dict:
+     """
+     The generator arguments for the persistent disk cache tier configured
+@@ -287,6 +311,7 @@ class ExllamaV3Container:
+     draft_config: Optional[Config] = None
+     generator: Optional[AsyncGenerator] = None
+     vision_model: Optional[Model] = None
++    loras: List[LoadedLora]
+ 
+     # Class-specific vars
+     gpu_split: Optional[List[float]] = None
+@@ -324,6 +349,7 @@ class ExllamaV3Container:
+         # would be a single object shared by every container.
+         self.active_job_ids = {}
+         self.job_phases = {}
++        self.loras = []
+         self.load_lock = asyncio.Lock()
+         self.load_condition = asyncio.Condition()
+         self.autosplit_reserve = [96 / 1024]
+@@ -437,14 +463,27 @@ class ExllamaV3Container:
  
          # Prepare vision model if requested in config
          self.vision_model = None
@@ -39,7 +105,119 @@ index a7400b3..c6c42fc 100644
                  image_embedding_cache.configure(config.memory.sysmem_multimodal_cache)
              else:
                  xlogger.warning(
-@@ -1307,11 +1321,41 @@ class ExllamaV3Container:
+@@ -1247,20 +1286,101 @@ class ExllamaV3Container:
+         while len(self.active_job_ids) > 0:
+             await asyncio.sleep(0.01)
+ 
+-    # TODO: Wire up exllamav3's LoRA support once the API surface for it is decided
+     async def load_loras(self, lora_directory: pathlib.Path, **kwargs) -> Dict[str, List[str]]:
+-        """Stub. LoRAs aren't hooked up to the ExLlamaV3 backend yet."""
++        """
++        Loads LoRA adapters onto the model and rebuilds the generator.
+ 
+-        xlogger.error("LoRA loading is not hooked up to the ExLlamaV3 backend yet.")
+-        return {
+-            "success": [],
+-            "failure": [lora.get("name", "unknown") for lora in kwargs.get("loras", [])],
+-        }
++        Waits for running jobs (or cancels them with skip_wait) first. The
++        adapters are applied in place on the model's layers, so this holds the
++        load lock until the new generator is ready.
+ 
+-    def get_loras(self) -> List[Any]:
+-        """Stub. LoRAs aren't hooked up to the ExLlamaV3 backend yet."""
++        Args:
++            lora_directory: Directory holding one PEFT adapter folder per lora.
++            **kwargs: loras (list of dicts with a name and an optional scaling)
++                and skip_wait.
+ 
+-        return []
++        Returns:
++            The names of the loras that loaded and of those that failed.
++        """
++
++        loras = unwrap(kwargs.get("loras"), [])
++        names = [lora.get("name") for lora in loras if lora.get("name")]
++
++        if self.use_tp:
++            xlogger.error(
++                "LoRAs can't be loaded with tensor parallelism: ExLlamaV3 doesn't apply "
++                "them to tensor-parallel sliced layers, so they would have no effect."
++            )
++            return {"success": [], "failure": names}
++
++        if self.disk_cache_kwargs:
++            xlogger.error(
++                "LoRAs can't be loaded with the disk cache enabled: its fingerprint doesn't "
++                "cover runtime adapters, so base model and adapter K/V pages would be mixed. "
++                "Unset disk_cache_dir to use LoRAs."
++            )
++            return {"success": [], "failure": names}
++
++        success = []
++        failure = []
++
++        try:
++            await self.load_lock.acquire()
++
++            # Wait for existing generation jobs to finish
++            await self.wait_for_jobs(kwargs.get("skip_wait"))
++
++            for lora in loras:
++                name = lora.get("name")
++                if not name:
++                    xlogger.warning(
++                        "One of your loras does not have a name. "
++                        "Please check your config.yml! Skipping lora load."
++                    )
++                    continue
++
++                scaling = unwrap(lora.get("scaling"), 1.0)
++                xlogger.info(f"Adding lora: {name} at scaling {scaling}")
++
++                try:
++                    # Reads and applies the weights, off the event loop
++                    adapter = await asyncio.to_thread(
++                        LoRA.from_directory, self.model, str(lora_directory / name), scaling
++                    )
++                except Exception as exc:
++                    xlogger.error(f"Failed to load lora {name}: {exc}")
++                    failure.append(name)
++                    continue
++
++                if not adapter.target_modules:
++                    adapter.unload()
++                    xlogger.error(
++                        f"Lora {name} matched no layers of this model. "
++                        "Is it an adapter for a different base model?"
++                    )
++                    failure.append(name)
++                    continue
++
++                self.loras.append(LoadedLora(name=name, scaling=scaling, lora=adapter))
++                success.append(name)
++                xlogger.info(f"Lora successfully added: {name}")
++
++            # The weights changed under the prompt cache: its pages and recurrent
++            # checkpoints would be reused for prompts they no longer match
++            if success:
++                await self.create_generator(lock_held=True)
++        finally:
++            self.load_lock.release()
++
++            async with self.load_condition:
++                self.load_condition.notify_all()
++
++        return {"success": success, "failure": failure}
++
++    def get_loras(self) -> List[LoadedLora]:
++        """The LoRAs currently applied to the model, in load order."""
++
++        return list(self.loras)
+ 
+     async def load_gen(self, progress_callback=None, **kwargs):
+         """
+@@ -1379,11 +1499,41 @@ class ExllamaV3Container:
          else:
              xlogger.info(f"Warmup finished in {elapsed:.1f} s")
  
@@ -82,7 +260,7 @@ index a7400b3..c6c42fc 100644
              for value in self.vision_model.load_gen(
                  reserve_per_device=None if self.gpu_split else self.autosplit_reserve,
                  use_per_device=self.gpu_split or None,
-@@ -1319,6 +1363,7 @@ class ExllamaV3Container:
+@@ -1391,6 +1541,7 @@ class ExllamaV3Container:
              ):
                  if value:
                      yield value
@@ -90,7 +268,95 @@ index a7400b3..c6c42fc 100644
  
          if self.draft_loads_separately:
              for value in self.draft_model.load_gen(
-@@ -1520,8 +1565,10 @@ class ExllamaV3Container:
+@@ -1437,7 +1588,7 @@ class ExllamaV3Container:
+             if value:
+                 yield value
+ 
+-    async def create_generator(self):
++    async def create_generator(self, lock_held: bool = False):
+         """
+         Create and save a Exllama generator class.
+ 
+@@ -1446,15 +1597,21 @@ class ExllamaV3Container:
+         replacement is constructed. close() is what actually frees the old
+         generator's host-side caches: the failed jobs and their tracebacks keep
+         the object itself reachable for a while, so the collection is best-effort.
++
++        Args:
++            lock_held: The caller already holds the load lock and has emptied the
++                job queue (LoRA load and unload). The lock is neither acquired
++                nor released here, and running jobs are not cancelled.
+         """
+ 
+         try:
+             # Don't acquire locks unless a model is loaded
+             if self.loaded:
+-                await self.load_lock.acquire()
++                if not lock_held:
++                    await self.load_lock.acquire()
+ 
+-                # Immediately cancel all jobs
+-                await self.wait_for_jobs(skip_wait=True)
++                    # Immediately cancel all jobs
++                    await self.wait_for_jobs(skip_wait=True)
+ 
+                 # Retire the previous generator before replacing it. Cancelling the
+                 # jobs alone leaves its iteration task alive, parked on an emptied
+@@ -1541,8 +1698,9 @@ class ExllamaV3Container:
+                 )
+         finally:
+             # This means the generator is being recreated
+-            # The load lock is already released in the load function
+-            if self.loaded:
++            # The load lock is already released in the load function, and a
++            # caller that holds it (lock_held) releases it itself
++            if self.loaded and not lock_held:
+                 self.load_lock.release()
+ 
+                 async with self.load_condition:
+@@ -1557,9 +1715,31 @@ class ExllamaV3Container:
+             **kwargs: Additional unloading options (e.g., shutdown).
+         """
+ 
+-        # Nothing to do for LoRA-only unloads until LoRAs are hooked up
++        # LoRA-only unloads rebuild the generator, which drops its prompt cache:
++        # the cached K/V pages were computed with the adapters applied
+         if loras_only:
+-            xlogger.error("LoRA unloading is not hooked up to the ExLlamaV3 backend yet.")
++            try:
++                await self.load_lock.acquire()
++
++                # Wait for other jobs to finish
++                await self.wait_for_jobs(kwargs.get("skip_wait"))
++
++                if not self.loras:
++                    return
++
++                for loaded in self.loras:
++                    loaded.lora.unload()
++
++                self.loras = []
++                await self.create_generator(lock_held=True)
++
++                xlogger.info("Loras unloaded.")
++            finally:
++                self.load_lock.release()
++
++                async with self.load_condition:
++                    self.load_condition.notify_all()
++
+             return
+ 
+         # Used when shutting down the server
+@@ -1583,6 +1763,7 @@ class ExllamaV3Container:
+                 self.generator = None
+ 
+             self.model.unload()
++            self.loras = []
+             self.model = None
+             self.config = None
+             self.cache = None
+@@ -1594,8 +1775,10 @@ class ExllamaV3Container:
                  self.draft_config = None
                  self.draft_cache = None
  
@@ -103,7 +369,7 @@ index a7400b3..c6c42fc 100644
                  self.vision_model = None
  
              gc.collect()
-@@ -1767,6 +1814,7 @@ class ExllamaV3Container:
+@@ -1841,6 +2024,7 @@ class ExllamaV3Container:
          channel_parser=None,
          label: Optional[str] = None,
          return_logits: bool = False,
@@ -111,7 +377,7 @@ index a7400b3..c6c42fc 100644
      ) -> AsyncIterator[Dict[str, Any]]:
          """
          Generates a response iteratively (streaming) for a given prompt.
-@@ -1821,6 +1869,7 @@ class ExllamaV3Container:
+@@ -1895,6 +2079,7 @@ class ExllamaV3Container:
                  channel_parser=channel_parser,
                  label=label,
                  return_logits=return_logits,
@@ -119,7 +385,7 @@ index a7400b3..c6c42fc 100644
              ):
                  yield generation_chunk
          finally:
-@@ -2455,6 +2504,7 @@ class ExllamaV3Container:
+@@ -2529,6 +2714,7 @@ class ExllamaV3Container:
          channel_parser=None,
          label: Optional[str] = None,
          return_logits: bool = False,
@@ -127,7 +393,7 @@ index a7400b3..c6c42fc 100644
      ):
          """
          Create generator function for prompt completion.
-@@ -2512,15 +2562,18 @@ class ExllamaV3Container:
+@@ -2586,15 +2772,18 @@ class ExllamaV3Container:
          stop_conditions += self.config.eos_token_id_list
          stop_conditions = list(set(stop_conditions))
  
@@ -155,6 +421,19 @@ index a7400b3..c6c42fc 100644
  
          # The first index will always be the positive prompt
          context_len = input_ids[0].size(dim=-1)
+@@ -2759,7 +2948,11 @@ class ExllamaV3Container:
+                 return_logits=return_logits,
+                 max_rq_tokens=max_rq_tokens,
+                 stop_on_loop=bool(params.loop_detect),
+-                cache_salt=getattr(params, "cache_salt", None),
++                **(
++                    {"cache_salt": getattr(params, "cache_salt", None)}
++                    if engine_supports_cache_salt()
++                    else {}
++                ),
+                 filters=(
+                     []
+                     if in_reasoning and not (phases.engine_trigger or phases.gated)
 diff --git a/backends/exllamav3/vision.py b/backends/exllamav3/vision.py
 index c2cd150..fd6e3ee 100644
 --- a/backends/exllamav3/vision.py
@@ -265,10 +544,10 @@ index c2cd150..fd6e3ee 100644
      cached = image_embedding_cache.put(key, url, embedding, protected)
      size = embedding_nbytes(embedding)
 diff --git a/common/status_display.py b/common/status_display.py
-index e376baa..dc1c967 100644
+index 734dbed..0a63dca 100644
 --- a/common/status_display.py
 +++ b/common/status_display.py
-@@ -41,6 +41,7 @@ class JobStatus:
+@@ -49,6 +49,7 @@ class JobStatus:
      prefill_tokens: int = 0
      gen_tokens: int = 0
      created: float = field(default_factory=time.monotonic)
@@ -276,7 +555,7 @@ index e376baa..dc1c967 100644
      samples: deque = field(default_factory=deque)
      first_generated: float = 0.0
      last_generated: float = 0.0
-@@ -82,6 +83,8 @@ class JobStatus:
+@@ -92,6 +93,8 @@ class JobStatus:
              return
  
          self.stage = "prefill"
@@ -285,7 +564,7 @@ index e376baa..dc1c967 100644
          self.cached_tokens = cached_tokens
          self.prefill_tokens = cached_tokens
          self._changed()
-@@ -94,6 +97,8 @@ class JobStatus:
+@@ -104,6 +107,8 @@ class JobStatus:
              return
  
          self.stage = "prefill"
@@ -294,6 +573,19 @@ index e376baa..dc1c967 100644
          self.prefill_tokens = max(self.prefill_tokens, progress)
          self._changed()
  
+diff --git a/docs/02.-Server-options.md b/docs/02.-Server-options.md
+index 20ab175..490d3d2 100644
+--- a/docs/02.-Server-options.md
++++ b/docs/02.-Server-options.md
+@@ -157,6 +157,8 @@ Note: Sub-block of Mode Options. Same rules apply.
+ | name          | String (None)    | Folder name of a lora to load.<br><br>Note: An element of the `loras` key |
+ | scaling       | Float (1.0)      | "Weight" to apply the lora on the parent model. For example, applying a lora with 0.9 scaling will lower the amount of application on the parent model.<br><br>Note: An element of the `loras` key |
+ 
++Note: ExLlamaV3 loads LoRAs in PEFT format (`adapter_config.json` and `adapter_model.safetensors`), trained on the unquantized base model. Loading or unloading a lora waits for running requests to finish (or cancels them with `skip_queue`) and clears the prompt cache. Loras are not available with `tensor_parallel` or `disk_cache_dir`.
++
+ ### Memory Options
+ 
+ | Config Option                  | Type (Default) | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 diff --git a/endpoints/OAI/utils/chat_completion.py b/endpoints/OAI/utils/chat_completion.py
 index 2d47e03..88f33ec 100644
 --- a/endpoints/OAI/utils/chat_completion.py
@@ -441,7 +733,7 @@ index 2d47e03..88f33ec 100644
              gen_tasks.append(gen_task)
 diff --git a/endpoints/OAI/utils/turn_token_cache.py b/endpoints/OAI/utils/turn_token_cache.py
 new file mode 100644
-index 0000000..c05ff19
+index 0000000..35b92cd
 --- /dev/null
 +++ b/endpoints/OAI/utils/turn_token_cache.py
 @@ -0,0 +1,382 @@
@@ -715,9 +1007,9 @@ index 0000000..c05ff19
 +        else []
 +    )
 +    if (
-+        not data.messages
-+        or data.continue_final_message
-+        or not data.add_generation_prompt
++        not getattr(data, "messages", None)
++        or getattr(data, "continue_final_message", False)
++        or not getattr(data, "add_generation_prompt", True)
 +        or (mm_list and getattr(mc, "inkling", False))
 +    ):
 +        return None
@@ -828,7 +1120,7 @@ index 0000000..c05ff19
 +
 +    return None
 diff --git a/endpoints/core/router.py b/endpoints/core/router.py
-index ee322bb..7af3aff 100644
+index 5127e3e..7eb6f78 100644
 --- a/endpoints/core/router.py
 +++ b/endpoints/core/router.py
 @@ -1,7 +1,9 @@
@@ -841,7 +1133,7 @@ index ee322bb..7af3aff 100644
  from common.multimodal import MultimodalEmbeddingWrapper
  from fastapi import APIRouter, Depends, HTTPException, Request, Response
  from fastapi.responses import JSONResponse
-@@ -438,6 +440,150 @@ async def unload_model():
+@@ -444,6 +446,150 @@ async def unload_model():
      await model.unload_model(skip_wait=True)
  
  
@@ -992,44 +1284,304 @@ index ee322bb..7af3aff 100644
  @router.post("/v1/download", dependencies=[Depends(check_admin_key)])
  async def download_model(request: Request, data: DownloadRequest) -> DownloadResponse:
      """Downloads a model from HuggingFace."""
-diff --git a/endpoints/ui/static/status.js b/endpoints/ui/static/status.js
-index 297386a..eb4bc72 100644
---- a/endpoints/ui/static/status.js
-+++ b/endpoints/ui/static/status.js
-@@ -957,12 +957,35 @@ async function poll() {
-       const data = await (await api("/v1/status")).json();
-       const t = performance.now() / 1000;
-       const last = state.lastCounters;
-+      const isPrefilling = (data.jobs || []).some(j => j.stage === "prefill" || j.stage === "resuming");
-       if (last && t > last.t) {
-         const dt = t - last.t;
-+        const dPrefill = Math.max(data.prefilled_tokens - last.prefilled, 0);
-+        let prefillRate = dPrefill / dt;
-+        // Prefill reports in whole chunks (e.g. +4096 every ~3s), which otherwise plots
-+        // as 8,000+ T/s spikes surrounded by zeros. Spread each chunk's delta evenly across
-+        // the polling slots elapsed since prefill started / last chunk landed.
-+        if (dPrefill > 0 && state.prefillSpanStart != null && t > state.prefillSpanStart) {
-+          const spanDt = t - state.prefillSpanStart;
-+          if (spanDt > dt * 1.2 && spanDt <= 30) {
-+            prefillRate = dPrefill / spanDt;
-+            for (let i = state.history.length - 1; i >= 0; i--) {
-+              if (state.history[i].t <= state.prefillSpanStart) break;
-+              if (state.history[i].prefill === 0) state.history[i].prefill = prefillRate;
-+            }
-+          }
-+          state.prefillSpanStart = isPrefilling ? t : null;
-+        } else if (dPrefill === 0) {
-+          if (isPrefilling) {
-+            if (state.prefillSpanStart == null) state.prefillSpanStart = last.t;
-+          } else {
-+            state.prefillSpanStart = null;
-+          }
-+        }
-         state.history.push({
-           t,
-           gen: Math.max(data.generated_tokens - last.generated, 0) / dt,
--          prefill: Math.max(data.prefilled_tokens - last.prefilled, 0) / dt,
-+          prefill: prefillRate,
-         });
-         while (state.history.length && t - state.history[0].t > HISTORY_SECONDS) state.history.shift();
-       }
+diff --git a/endpoints/core/utils/lora.py b/endpoints/core/utils/lora.py
+index c8c9cc4..9a6c544 100644
+--- a/endpoints/core/utils/lora.py
++++ b/endpoints/core/utils/lora.py
+@@ -18,11 +18,7 @@ def get_lora_list(lora_path: pathlib.Path):
+ def get_active_loras():
+     if model.container:
+         active_loras = [
+-            LoraCard(
+-                id=pathlib.Path(lora.lora_path).parent.name,
+-                scaling=lora.lora_scaling * lora.lora_r / lora.lora_alpha,
+-            )
+-            for lora in model.container.get_loras()
++            LoraCard(id=lora.name, scaling=lora.scaling) for lora in model.container.get_loras()
+         ]
+     else:
+         active_loras = []
+diff --git a/main.py b/main.py
+index b904ec9..bf07035 100644
+--- a/main.py
++++ b/main.py
+@@ -237,7 +237,7 @@ def entrypoint(
+ 
+         # Exit cleanly on an outdated engine instead of printing a traceback
+         try:
+-            check_package_version("exllamav3", "1.7.3")
++            check_package_version("exllamav3", "1.7.1")
+         except RuntimeError as exc:
+             raise SystemExit(str(exc)) from None
+ 
+diff --git a/tests/test_lora.py b/tests/test_lora.py
+new file mode 100644
+index 0000000..e17ac84
+--- /dev/null
++++ b/tests/test_lora.py
+@@ -0,0 +1,265 @@
++"""Tests for LoRA loading and unloading on the ExLlamaV3 container."""
++
++import asyncio
++import pathlib
++from types import SimpleNamespace
++
++import pytest
++
++pytest.importorskip("exllamav3")
++
++import backends.exllamav3.model as model_module  # noqa: E402
++from backends.exllamav3.model import ExllamaV3Container, LoadedLora  # noqa: E402
++from common import model as common_model  # noqa: E402
++from endpoints.core.utils.lora import get_active_loras  # noqa: E402
++
++
++class FakeAdapter:
++    def __init__(self, name, scaling, target_modules):
++        self.name = name
++        # The effective factor differs from the requested scaling in real adapters
++        self.lora_scaling = scaling * 0.5
++        self.target_modules = target_modules
++        self.unloads = 0
++
++    def unload(self):
++        self.unloads += 1
++
++
++class FakeGenerator:
++    def __init__(self, **kwargs):
++        self.closed = False
++        self.error = None
++        self.generator = SimpleNamespace(max_batch_size=4, recurrent_cache=None)
++
++    async def close(self):
++        self.closed = True
++
++
++@pytest.fixture
++def fake_lora(monkeypatch):
++    class FakeLoRA:
++        missing = set()
++        no_match = set()
++        calls = []
++        adapters = {}
++
++        @staticmethod
++        def from_directory(model, directory, lora_scaling):
++            name = pathlib.PurePath(directory).name
++            FakeLoRA.calls.append((model, directory, lora_scaling))
++            if name in FakeLoRA.missing:
++                raise FileNotFoundError(directory)
++
++            target_modules = [] if name in FakeLoRA.no_match else ["q_proj"]
++            adapter = FakeAdapter(name, lora_scaling, target_modules)
++            FakeLoRA.adapters[name] = adapter
++            return adapter
++
++    monkeypatch.setattr(model_module, "LoRA", FakeLoRA)
++    return FakeLoRA
++
++
++@pytest.fixture
++def built(monkeypatch):
++    """The generators constructed by create_generator, in order."""
++
++    generators = []
++
++    class RecordingGenerator(FakeGenerator):
++        def __init__(self, **kwargs):
++            super().__init__(**kwargs)
++            generators.append(self)
++
++    monkeypatch.setattr(model_module, "AsyncGenerator", RecordingGenerator)
++    return generators
++
++
++def make_container():
++    container = ExllamaV3Container.__new__(ExllamaV3Container)
++    container.loaded = True
++    container.load_lock = asyncio.Lock()
++    container.load_condition = asyncio.Condition()
++    container.active_job_ids = {}
++    container.generator = FakeGenerator()
++    container.model = SimpleNamespace(unloads=0)
++    container.model.unload = lambda: setattr(
++        container.model, "unloads", container.model.unloads + 1
++    )
++    container.cache = None
++    container.draft_model = None
++    container.draft_cache = None
++    container.tokenizer = None
++    container.max_batch_size = 4
++    container.chunk_size = 1024
++    container.draft_num_tokens = None
++    container.dynamic_draft = False
++    container.ngram_match_min = 0
++    container.hybrid_draft_tokens = 0
++    container.draft_max_rows = 0
++    container.sparse_draft_head = 0
++    container.recurrent_checkpoint_interval = None
++    container.recurrent_checkpoint_interval_pp = None
++    container.use_tp = False
++    container.disk_cache_kwargs = {}
++    container.loras = []
++    return container
++
++
++def test_load_two_loras_rebuilds_the_generator_once(tmp_path, fake_lora, built, monkeypatch):
++    container = make_container()
++    old = container.generator
++    monkeypatch.setattr(common_model, "container", container)
++
++    result = asyncio.run(
++        container.load_loras(
++            tmp_path,
++            loras=[{"name": "alpha", "scaling": 0.8}, {"name": "beta"}],
++        )
++    )
++
++    assert result == {"success": ["alpha", "beta"], "failure": []}
++
++    # The adapters are loaded from their own folders at the requested scaling
++    assert fake_lora.calls == [
++        (container.model, str(tmp_path / "alpha"), 0.8),
++        (container.model, str(tmp_path / "beta"), 1.0),
++    ]
++
++    # The API reports what was requested, not the adapter's effective factor
++    cards = get_active_loras().data
++    assert [(card.id, card.scaling) for card in cards] == [("alpha", 0.8), ("beta", 1.0)]
++
++    # One rebuild for the whole batch, with the old generator retired
++    assert len(built) == 1
++    assert container.generator is built[0]
++    assert old.closed
++    assert not built[0].closed
++    assert not container.load_lock.locked()
++
++
++def test_partial_failure_keeps_only_the_good_adapter(tmp_path, fake_lora, built):
++    fake_lora.missing = {"gone"}
++    fake_lora.no_match = {"other-base"}
++    container = make_container()
++
++    result = asyncio.run(
++        container.load_loras(
++            tmp_path,
++            loras=[
++                {"name": "good", "scaling": 1.0},
++                {"name": "gone"},
++                {"scaling": 1.0},
++                {"name": "other-base"},
++            ],
++        )
++    )
++
++    # The nameless entry is skipped, not reported as a failed None
++    assert result == {"success": ["good"], "failure": ["gone", "other-base"]}
++    assert [lora.name for lora in container.get_loras()] == ["good"]
++
++    # An adapter that matched no layers is detached from the model again
++    assert fake_lora.adapters["other-base"].unloads == 1
++    assert fake_lora.adapters["good"].unloads == 0
++    assert len(built) == 1
++    assert not container.load_lock.locked()
++
++
++def test_all_failed_leaves_the_generator_and_its_cache_alone(tmp_path, fake_lora, built):
++    fake_lora.missing = {"gone"}
++    container = make_container()
++    old = container.generator
++
++    result = asyncio.run(container.load_loras(tmp_path, loras=[{"name": "gone"}]))
++
++    assert result == {"success": [], "failure": ["gone"]}
++    assert container.generator is old
++    assert not old.closed
++    assert built == []
++    assert not container.load_lock.locked()
++
++
++@pytest.mark.parametrize(
++    "attribute, value",
++    [("use_tp", True), ("disk_cache_kwargs", {"disk_cache_dir": "/tmp/cache"})],
++)
++def test_unsupported_configurations_fail_every_lora(tmp_path, fake_lora, built, attribute, value):
++    container = make_container()
++    old = container.generator
++    setattr(container, attribute, value)
++
++    result = asyncio.run(
++        container.load_loras(
++            tmp_path,
++            loras=[{"name": "alpha"}, {"scaling": 1.0}, {"name": "beta", "scaling": 0.5}],
++        )
++    )
++
++    assert result == {"success": [], "failure": ["alpha", "beta"]}
++    assert fake_lora.calls == []
++    assert container.get_loras() == []
++    assert container.generator is old
++    assert not old.closed
++    assert built == []
++    assert not container.load_lock.locked()
++
++
++def test_unload_loras_detaches_every_adapter_and_keeps_the_model(fake_lora, built):
++    container = make_container()
++    old = container.generator
++    adapters = [FakeAdapter("alpha", 1.0, ["q_proj"]), FakeAdapter("beta", 1.0, ["q_proj"])]
++    container.loras = [LoadedLora(name=a.name, scaling=1.0, lora=a) for a in adapters]
++
++    asyncio.run(container.unload(loras_only=True))
++
++    assert [adapter.unloads for adapter in adapters] == [1, 1]
++    assert container.get_loras() == []
++    assert container.model is not None
++    assert container.model.unloads == 0
++    assert container.loaded
++
++    # The prompt cache goes with the adapters
++    assert len(built) == 1
++    assert container.generator is built[0]
++    assert old.closed
++    assert not container.load_lock.locked()
++
++    # Nothing left to unload: no adapter is touched twice, no needless rebuild
++    asyncio.run(container.unload(loras_only=True))
++
++    assert [adapter.unloads for adapter in adapters] == [1, 1]
++    assert len(built) == 1
++    assert container.generator is built[0]
++    assert not built[0].closed
++    assert not container.load_lock.locked()
++
++
++def test_waiting_requests_are_released_once_loras_are_loaded(tmp_path, fake_lora, built):
++    container = make_container()
++
++    async def scenario():
++        # A running request keeps the load waiting for it, with the lock held
++        container.active_job_ids["req"] = None
++        loading = asyncio.create_task(container.load_loras(tmp_path, loras=[{"name": "alpha"}]))
++        await asyncio.sleep(0.05)
++        assert container.load_lock.locked()
++
++        # What stream_generate does before it accepts a request
++        async def request():
++            async with container.load_condition:
++                await container.load_condition.wait_for(lambda: not container.load_lock.locked())
++
++        waiting = asyncio.create_task(request())
++        await asyncio.sleep(0.05)
++        assert not waiting.done()
++
++        container.active_job_ids.clear()
++        result = await loading
++        await asyncio.wait_for(waiting, timeout=1)
++        return result
++
++    result = asyncio.run(scenario())
++
++    assert result == {"success": ["alpha"], "failure": []}
++    assert not container.load_lock.locked()
