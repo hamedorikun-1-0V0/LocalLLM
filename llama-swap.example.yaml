@@ -118,7 +118,7 @@ models:
 
   "qwen4-dflash":
     name: "Qwen4-35B Uncensored (256K + DFlash2-V2 旗舰原精档)"
-    description: "全精 4.22bpw 旗舰极速档 v0.3.2 (101 GPU席/余~1.0~1.5G物理显存)：S3 WDDM真值预订+SpillGuard扩容至split=155(+12席) + S2释放~9.8G系统Commit + S5 BurstEdit H=15代码爆发(~193 T/s) + S7 65K提案头v2(33控制符+1024行动态OOV环) + NA-01自适应GDN单Warp核 + S9电源节流豁免与WDDM冲刷 + M7-2 FP8残差 + 弹性16K巨块预填 + M5-3 RelayCaching + 最大耦合无损验证 + 512M零锁页KVMem/SSD + split=155"
+    description: "全精 4.22bpw 旗舰极速档 v0.3.3 (101 GPU席/余~1.0~1.5G物理显存)：S3 WDDM真值预订+SpillGuard扩容至split=155(+12席) + S2释放~9.8G系统Commit + S5 BurstEdit H=15代码爆发 + S7 65K提案头v2(33控制符+1024行动态OOV环) + 单Warp融合最大耦合核/MoE换槽C++全栈/64M词表RAM缓存/矢量化QSA(常规~129 T/s) + NA-01自适应GDN单Warp核 + S9电源节流豁免与WDDM冲刷 + M7-2 FP8残差 + 弹性16K巨块预填 + M5-3 RelayCaching + 512M零锁页KVMem/SSD + split=155"
     useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
