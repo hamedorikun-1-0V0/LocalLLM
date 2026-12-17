@@ -2,7 +2,7 @@
 
 在 12GB 显卡 + 32GB 内存的 Windows 电脑上本地运行 Qwen4-35B-A3B（MoE）的一套改造：
 
-- 给 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 和 [TabbyAPI](https://github.com/theroyallab/tabbyAPI) 打的补丁，覆盖 CPU/GPU 混合 MoE、投机解码与独立 65K 4-bit 无损草稿提案头、运行期 LoRA（含 CUDA Graph 热插拔）、256K～512K 长上下文、非严格前缀缓存拼接（RelayCaching）、弹性借显存 16K 巨块预填与缓冲归还、Win32 无缓冲模型加载、自适应动态换槽与 Windows WDDM 显存/内存治理
+- 给 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 和 [TabbyAPI](https://github.com/theroyallab/tabbyAPI) 打的补丁，覆盖 CPU/GPU 混合 MoE、投机解码与独立 65K 4-bit 无损草稿提案头（v2 补齐全部 33 控制符 + 1024 行动态上下文 OOV 环）、严格无损 `BurstEdit` 代码爆发状态机、自适应单 Warp `GDN V_SPLIT=8/16` 核、运行期 LoRA（含 CUDA Graph 热插拔与 Win10 防 TDR 拆弹）、256K～512K 长上下文与异步锁页 GDN 快照、非严格前缀缓存拼接（RelayCaching）、弹性借显存 16K 巨块预填与缓冲归还、Win32 无缓冲模型加载、自适应动态换槽，以及 Windows WDDM 显存后备 Commit 释放（省约 `9.8 GiB` 系统提交）、三源真值驻留预订与 `SpillGuard` 安全扩容
 - 一个托盘程序和 [llama-swap](https://github.com/mostlygeek/llama-swap) 配置：平时不占显存，收到请求自动加载，闲置自动卸载
 
 > Unofficial patches for ExLlamaV3 and TabbyAPI, tuned for running large MoE models on a single 12 GB GPU under Windows. Not affiliated with the upstream projects — please do not report issues from this patch set upstream.
@@ -13,7 +13,7 @@
 
 | 档位 | 上下文与显存 / 内存 | 实测表现 |
 | --- | --- | --- |
-| 旗舰原精（`qwen4-dflash`） | 256K，`8,6` KV，12GB 显卡余约 2.1G | 正常 `T=1.0` 短文约 **111.9～118.5 T/s**（中文小说破百 100～105.6 T/s、代码/Agent 123～125.5 T/s）；50K 中文分析约 98～102.2 T/s，50K 预填约 3,300～3,480 T/s |
+| 旗舰原精（`qwen4-dflash`） | 256K，`8,6` KV，101 席 GPU 热专家（`split=155`），余约 `1.0～1.5G` 物理显存，S2 后进程 `PrivateCommit` 仅约 `5.5G` | 正常 `T=1.0` 短文常规均速 **117.7～121.0 T/s**（Agent 工具链 + FIM **129.1 T/s**、代码重构 `BurstEdit H=15` 均速 **171～193 T/s**，单趟峰值 **221.7 T/s**）；69K 长文持续稳态 **104.4 T/s**（预填 **3,244～3,780 T/s**），零共享内存溢出 |
 | 512K 超长文档（`qwen4-dflash-512k`） | 512K，`4,4` KV（满窗 2.81G 锁页） | >=48K 自动借显存走 16K 巨块预填（约 3,100～3,400 T/s，缓冲归还提速 7.57×），修改 System Prompt 走 RelayCaching 提速 18× |
 | 游戏共存（`qwen4-eco`） | 128K，约 6.5G 显存 / 7.8G 内存 | 约 33～40 T/s |
 | 极限双省（`qwen4-mini`） | 128K，约 5.6G 显存 / 5.5G 内存 | 约 21 T/s |
@@ -63,13 +63,13 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install -r src\exllamav3\requirements.txt
 
 # 3. 安装打过补丁的 ExLlamaV3：从 Releases 下载最新版预编译包
-.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm030.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
+.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm032.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
 
 # 4. 安装 TabbyAPI
 .\.venv\Scripts\python -m pip install -e src\tabbyAPI
 ```
 
-- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系。**从 v0.2.0 升级到 v0.3.0 时必须重新安装新 wheel**（本版新增 `lora.cu` 等 20 余个 C++/CUDA 源文件更新），并同步更新 `src\tabbyAPI` 到新基线 `9c601088` 后重打 `patches\tabbyAPI.patch`。
+- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系（`sm_86 / sm_89 / sm_120+PTX`）。**从 v0.3.0 升级到 v0.3.2 时必须安装新 wheel**（本版更新了 `gdn.cu`、`lora.cu`、`hc_mix.cu`、`dflash2.cu`、`exl3_gemm*.cu`、`moe_handoff.cu`、`moe_mul1_pool.cpp` 等 C++/CUDA 内核）；`patches\tabbyAPI.patch` 与 v0.3.0 保持一致，已升级至 `9c601088` 基线的用户无需重打 TabbyAPI 补丁（但建议同步更新 `run_tabby_managed.py`、`llama-swap.yaml` 与 `src\tabbyAPI\config.yml` 中的 `cpu_moe_threads:` / `hybrid_draft_tokens: 15`）。
 - 第 4 步装 TabbyAPI 时**不要**带 `[cu13]` 之类的 extra，否则会装上官方的 ExLlamaV3，覆盖掉补丁版本。
 
 ### 自己编译（可选）
@@ -89,7 +89,7 @@ py -3.12 -m venv .venv
 
 - 主模型：`Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8`（需自行下载，不在本仓库）
 - 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw`，在 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 下载。它是 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 用中文数据继续蒸馏后量化的版本（Apache-2.0），压缩包内含改动说明
-- 独立 65K 4-bit 草稿提案头（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.0) 下载后解压放到 `models\` 目录。由原模型 `lm_head` 按中英频次重排截断为 65,536 词表并量化为 EXL3 4-bit（Apache-2.0），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
+- 独立 65K 4-bit 草稿提案头 v2（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.2](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.2) 下载 `Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip` 解压覆盖到 `models\` 目录。v2 在中英高频词表基础上强制补齐了 Qwen4 分词器全部 33 个特殊与控制符（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
 
 将模型目录与提案头文件放到 `models\` 下。若改用其他模型或自行二次压制的轻量化模型（见 `FEATURES.md` 中的保浅压深 `LOD-K3` 思路），修改 `llama-swap.yaml` 中的 `useModelName`、`--cpu-moe-split-experts` 与 `src\tabbyAPI\config.yml` 中的 `model_name` 即可。
 
@@ -107,9 +107,9 @@ py -3.12 -m venv .venv
 
 补丁里除了作者自己的改动，还合入或借鉴了以下上游提交、社区 PR 与开源研究，感谢原作者：
 
-- **ExLlamaV3 社区 PR 与上游提交**：`#641`（Jean-David Rioux）、`#660 / #661 / #672 / #674 / #684`（Komeiji-Shiki）、`#690`（Heitor Felipe Soares Silva），`#490 / #622 / #623 / #667 / #712`，`#748 / #749 / #750`（及运行期 LoRA 融合 GEMM 与 `model_init` 后续提交），`#761 / #764 / #767 / #776 / #777 / #778 / #780`，以及上游 `f5dd6322`（Tensor Core 2D Hadamard）、`77fd6526`（MoE 空行竞态修复）、`5487ef0e`（C++ 4-way TinyLFU `NgramRowCache`）、`2d476039`
+- **ExLlamaV3 社区 PR 与上游提交**：`#641`（Jean-David Rioux）、`#660 / #661 / #672 / #674 / #684`（Komeiji-Shiki）、`#690`（Heitor Felipe Soares Silva），`#490 / #551 / #589 / #622 / #623 / #667 / #712 / #732`，`#748 / #749 / #750`（及运行期 LoRA 融合 GEMM 与 `model_init` 后续提交），`#761 / #764 / #767 / #776 / #777 / #778 / #780`，以及上游 `f5dd6322`（Tensor Core 2D Hadamard）、`77fd6526`（MoE 空行竞态修复）、`5487ef0e`（C++ 4-way TinyLFU `NgramRowCache`）、`d02a8bfe`（`fewq_grid_y` 固定图网格封顶）、`2d476039`
 - **TabbyAPI 社区 PR 与上游更新**：`#520`、`#526`（ExLlamaV3 运行期 LoRA 端点）、`#537`（Komeiji-Shiki）、`#538`、`#540`、`#541`、`#543`、`#544`、`#545`
-- **跨项目启发**：[Creeper-of-Fire/llama-moe-tiering](https://github.com/Creeper-of-Fire/llama-moe-tiering)（Win32 `FILE_FLAG_NO_BUFFERING` 无缓冲直读与会话局部热专家思路）
+- **跨项目启发**：[Creeper-of-Fire/llama-moe-tiering](https://github.com/Creeper-of-Fire/llama-moe-tiering)（Win32 `FILE_FLAG_NO_BUFFERING` 无缓冲直读与会话局部热专家）、`KurrynDev13/Basalt-Ada`（WDDM 显存后备系统 Commit 释放与休眠恢复思路）、`Wallawalla47/Infernix`（Windows 电源节流豁免与 DXGI/NVML 显存有界超预算）、`Dankpaws/DankAttn`（爆发式投机编辑）、`SpecForge#1377`（草稿头控制符补齐）、`sglang#55370`（GDN 验证高并行 `V_SPLIT`）、`seppia#290`（可变激活清除 `__ldg`）与 `Xolotl#164`（Intel `WAITPKG` 线程池轻睡眠）
 
 ## 许可证
 

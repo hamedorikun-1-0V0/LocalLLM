@@ -308,7 +308,7 @@ $miRes = New-Object System.Windows.Forms.ToolStripMenuItem("显卡/内存：读�
 $miRes.Enabled = $false
 
 $miLoad256k       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：主力全能 (256K + 原生MTP · 进程内)")
-$miLoadDFlash     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极速全能 (256K + DFlash2 + 提案头 · T=1.0 110+ T/s)")
+$miLoadDFlash     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极速全能 (256K + DFlash2 + 提案头v2 · T=1.0 120+ T/s)")
 $miLoadDFlashLite = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：省内存极速 (256K + DFlash2 + ColdPool · ~11G 内存)")
 $miLoadLite       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极轻省内存 (128K + ColdPool · 仅 ~8.2G 内存)")
 $miLoadEco        = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：双省游戏共存 (128K · ~6.5G 显存 / ~7.8G 内存)")

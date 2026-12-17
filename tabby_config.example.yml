@@ -1,5 +1,5 @@
 # 模板文件：setup.ps1 会把下面路径里的默认安装目录替换成你的实际目录，复制为 src\tabbyAPI\config.yml。
-# TabbyAPI configuration tuned for RTX 4070 Ti (12 GB) + i5-12400F (6C/12T) + 32 GB DDR4 + NVMe
+# TabbyAPI configuration tuned for RTX 4070 Ti (12 GB) + i5-14600KF (14C/20T) + 32 GB DDR4 + NVMe
 # Profile: Keep Vision + 256K Context + Low RAM Footprint (~40-46 T/s)
 # Model: komeijishiki/Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8
 
@@ -37,7 +37,8 @@ model:
   # 86 hot experts in VRAM (ordered by saved expert_stats) + 170 cold experts in pageable CPU RAM
   autosplit_reserve: [160]
   cpu_moe_split_experts: 170
-  cpu_moe_threads: 6
+  # Leave null so ExLlamaV3 auto-sizes worker threads from physical cores - EXL3_MOE_HOST_CORES (e.g. 12T on i5-14600KF)
+  cpu_moe_threads:
   cpu_moe_pinned_arena: false
 
   # Stream both N-gram table (~20.8 GB) and 8-bit embed_tokens (~485 MiB) from NVMe on demand
@@ -65,7 +66,7 @@ draft_model:
   draft_num_tokens: 4
   dynamic_draft: true
   draft_confidence: 0.4
-  hybrid_draft_tokens: 12
+  hybrid_draft_tokens: 15
   sparse_draft_head: 0
 
 sampling:

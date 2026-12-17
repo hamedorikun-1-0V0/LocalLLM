@@ -6,8 +6,8 @@
 - **测试模型**：Qwen4-35B-A3B 的 EXL3 4.22bpw 量化（256 选 8 MoE，以及后文提及的保浅压深 `LOD-K3` 进阶版），草稿模型为 5.0bpw 的 `DFlash2-CN-V2`
 - 下文数字均为该机器实测结果，换硬件后会有差异，仅作参考。
 - 除非注明“微量化”（如 `M7-2` FP8 残差、`4,4` KV 或 `M5-2` 预填 INT8），其余改动均保持严格数学无损（与原路径逐比特一致，或投机验证仍严格由主模型完成）。
-- **默认值说明**：以下开关未设置时默认开启：`EXL3_MOE_INPROCESS`、`EXL3_MOE_FUSED_ROUTE_ISSUE`、`EXL3_MOE_MERGE_SORT`、`EXL3_MOE_RAW_ELASTIC`、`EXL3_MOE_ELASTIC_VRAM`、`EXL3_DFLASH2_GRAPH`、`EXL3_DFLASH2_SLICE_HEAD`、`EXL3_DSPARK_RHO`、`EXL3_GR_DECODE_MMA`、`EXL3_QSA_LAZY_RAM`、`EXL3_QSA_LAZY_POOLED`、`EXL3_QSA_VEGAS`、`EXL3_QSA_BULK_STAGE`、`EXL3_QSA_PREDEQ`、`EXL3_SESSION_SAM`、`EXL3_AUTOSPLIT_TRIM`、`EXL3_CPU_CACHE_PAGEABLE=auto`，以及 WDDM 下的 `EXL3_MOE_PROMOTE_STAGGER`（Windows 下 `EXL3_NGRAM_CACHE_MB` 默认 256，`EXL3_MAX_COUPLING_TEMP_SCALE` 默认 `0.8`）。需要关闭请显式设为 `0`。
-- 以下开关默认关闭（opt-in，零侵入）：`EXL3_DRAFT_PROPOSAL_HEAD`、`EXL3_MOE_BUFFERED_RECLAIM`、`EXL3_MOE_CPU_VNNI_PAIR`、`EXL3_MOE_CPU_VNNI_PREFETCH`、`EXL3_MOE_CPU_JOIN`、`EXL3_MOE_COLD_BOUND_REFS`、`EXL3_GR_WEIGHT_QUANT`、`EXL3_PREFILL_ELASTIC_JUMBO`、`EXL3_RELAY_CACHE`、`EXL3_STLOADER_NOBUF`、`EXL3_MOE_PROMOTE_ADAPTIVE`、`EXL3_DRAFT_POLICY`、`EXL3_SWIFTSPEC_KV`、`EXL3_MAX_COUPLING`、`EXL3_DFLASH2_HOST_CB`、`EXL3_PREFILL_BOOST_CHUNK`、`EXL3_MOE_INT8_PREFILL`、`EXL3_QSA_KV_SYSMEM`、`NVFP4` KV。
+- **默认值说明**：以下开关未设置时默认开启：`EXL3_MOE_INPROCESS`、`EXL3_MOE_FUSED_ROUTE_ISSUE`、`EXL3_MOE_MERGE_SORT`、`EXL3_MOE_RAW_ELASTIC`、`EXL3_MOE_ELASTIC_VRAM`、`EXL3_DFLASH2_GRAPH`、`EXL3_DFLASH2_SLICE_HEAD`、`EXL3_DSPARK_RHO`、`EXL3_GR_DECODE_MMA`、`EXL3_QSA_LAZY_RAM`、`EXL3_QSA_LAZY_POOLED`、`EXL3_QSA_VEGAS`、`EXL3_QSA_BULK_STAGE`、`EXL3_QSA_PREDEQ`、`EXL3_SESSION_SAM`、`EXL3_AUTOSPLIT_TRIM`、`EXL3_CPU_CACHE_PAGEABLE=auto`、`EXL3_GDN_VSPLIT=auto`、`EXL3_RECURRENT_ASYNC_STASH=1`（`EXL3_RECURRENT_PINNED_SLAB_MB=128`），以及 WDDM 下的 `EXL3_MOE_PROMOTE_STAGGER`（Windows 下 `EXL3_NGRAM_CACHE_MB` 默认 256，`EXL3_MAX_COUPLING_TEMP_SCALE` 默认 `0.8`）。需要关闭请显式设为 `0`。
+- 以下开关默认关闭（opt-in，零侵入）：`EXL3_DRAFT_PROPOSAL_HEAD`、`EXL3_DRAFT_CTX_RING`、`EXL3_BURST_EDIT`、`EXL3_RELEASE_VRAM_COMMIT`、`EXL3_WDDM_RESERVE_VRAM`、`EXL3_WDDM_PAST_BUDGET`、`EXL3_MOE_WDDM_FLUSH`、`EXL3_MOE_POOL_UMWAIT`、`EXL3_MOE_BUFFERED_RECLAIM`、`EXL3_MOE_CPU_VNNI_PAIR`、`EXL3_MOE_CPU_VNNI_PREFETCH`、`EXL3_MOE_CPU_JOIN`、`EXL3_MOE_COLD_BOUND_REFS`、`EXL3_GR_WEIGHT_QUANT`、`EXL3_PREFILL_ELASTIC_JUMBO`、`EXL3_RELAY_CACHE`、`EXL3_STLOADER_NOBUF`、`EXL3_MOE_PROMOTE_ADAPTIVE`、`EXL3_DRAFT_POLICY`、`EXL3_SWIFTSPEC_KV`、`EXL3_MAX_COUPLING`、`EXL3_DFLASH2_HOST_CB`、`EXL3_PREFILL_BOOST_CHUNK`、`EXL3_MOE_INT8_PREFILL`、`EXL3_QSA_KV_SYSMEM`、`NVFP4` KV。
 - 各生产档位的实际组合见 `llama-swap.example.yaml`。
 
 ---
@@ -16,7 +16,9 @@
 
 | 开关 | 作用与实测效果 |
 | --- | --- |
-| `EXL3_DRAFT_PROPOSAL_HEAD=<路径>` | **独立 `65K 4-bit` 无损草稿提案头（v0.3.0 新增）**：用仅占 `+64.63 MiB` VRAM 的中英高频 65,536 词表 EXL3 4-bit 压缩头专责草稿候选生成（单张 CUDA Graph 内零同步执行），目标验证侧始终走完整 248K 原 `lm_head`，保持 100% 严格无损（50K 双针逐位一致）。冷 L2 微基准提速 5.8×（`1,175～1,230 → 205～210 µs`），`qwen4-dflash` 单轮约省 `1.9 ms/r`、短文 4 题材全胜提升 `+5.2%～+6.7%`；若指定文件不存在自动平滑回退到目标 `lm_head` |
+| `EXL3_DRAFT_PROPOSAL_HEAD=<路径>` | **独立 `65K 4-bit` 无损草稿提案头 v2（v0.3.2 补齐全部 33 控制符）**：用仅占 `+64.63 MiB` VRAM 的中英高频 65,536 词表 EXL3 4-bit 压缩头专责草稿候选生成（单张 CUDA Graph 内零同步执行），目标验证侧始终走完整 248K 原 `lm_head`，保持 100% 严格无损（50K 双针逐位一致）。冷 L2 微基准提速 5.8×（`1,175～1,230 → 205～210 µs`），单轮约省 `1.9 ms/r`；v2 强制纳入全部 33 个 `added_tokens`（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等，借鉴 `SpecForge#1377`），Agent 工具调用 + FIM 场景相对 v1 再提速 **`+8.55%`**（`118.92 → 129.09 T/s`，其中 `Agent_ToolResponse_Chain +19.6%`）；若指定文件不存在自动平滑回退到目标 `lm_head` |
+| `EXL3_DRAFT_CTX_RING=1` | **65K 提案头 1024 行动态上下文 OOV 环（v0.3.2 新增）**：仅占 `+4.0 MiB` 静态 GPU 地址（CUDA Graph 安全，`bytearray` 掩码 `O(1)` 录入），将 prompt 与前文中出现过的超纲生僻专名/代码标识符自动纳入草稿候选覆盖。生僻专名与 CUDA 代码 OOV 基准提速 **`+9.6%`**（`100.75 → 110.40 T/s`，`E[L] +11.5%`），常规 4 题零回退 |
+| `EXL3_BURST_EDIT=1` + `EXL3_HYBRID_AGREE_K=4` + `EXL3_BURST_SKIP_DRAFT=1` | **严格无损 `BurstEdit` 宽验证爆发状态机（v0.3.2 新增，配 `hybrid_draft_tokens: 15`）**：实测 `M=1..32` 宽验证拐点锁定 `M=16 (draft=15)` 为 GDN/QSA/GR 快核共同上限；通过 `agree_k=4` 冷启印证 + 连胜期跳过 DFlash2 前向（省 `1.6～2.0 ms/r`）+ `_coupling_round=None` 零选偏严格无损验证。正常 `T=1.0` 对称 ABBA 实测代码重构 **`150.53 → 192.81 T/s`（`+28.1%`，单趟峰值 `221.68 T/s`）**，文档复述 **`145.93 → 169.96 T/s`（`+16.5%`）**，常规 4 题零回退 |
 | `EXL3_DRAFT_POLICY=2` | **DSpark 草稿长度调度**：根据草稿前缀累积存活率与实测离散步长成本表动态决定每轮草稿长度，替代固定长度。相比上一版策略，T=0 由 90.64 提至 96.19 T/s（中文 +8.66%），T=0.7 由 81.55 提至 83.34 T/s |
 | `EXL3_DSPARK_RHO=1` | 在 DSpark 中改用在线长期速率 ρ 决策（`G - ρ·C` 代替 `G / C`），三温度下均有 +0.7%～+1.7% 净提升 |
 | `EXL3_DRAFT_POLICY=1` | 较早的 Basalt 调度策略，留作对照 |
@@ -29,7 +31,7 @@
 | `EXL3_SESSION_SAM=1` | 索引本会话已出现内容的后缀自动机，跨会话保留 |
 | `EXL3_HYBRID_MATCH_MIN=6` | SAM 匹配器与 DFlash2 双重印证的最短匹配长度 |
 
-另合入 30 层 GDN 投机回滚 C++ 批量发射（PR `#622 + #623`）、`PLE_ngram` 投机验证单核融合快路径（`EXL3_PLE_FAST=1`，稳省 0.52 ms/轮），以及 **纯 Python DMTP 引擎支持**（v0.3.0 留库可选：DFlash2-HC + 原生 MTP 前缀、单张 CUDA Graph 4.42× 与 `kv_only` 7.98×，支持与 65K 提案头联用；留待大显存或慢目标模型场景复用，12GB 主力档默认仍采用单阶段 `DFlash2-CN-V2 + DSpark`）。
+另合入 30 层 GDN 投机回滚 C++ 批量发射（PR `#622 + #623`）、**`EXL3_GDN_VSPLIT=auto` 自适应单 Warp GDN 核（v0.3.2 默认启用：`seqlen>=6` 走 `V_SPLIT=16` 单 Warp 零 `__syncthreads()` 全 shuffle 归约 + `bf16x2` 向量读，512 CTA 填满 60 SM；`seqlen<=5` 走 `V_SPLIT=8`；30L CUDA Graph 微基准 `q=8 +17.5% (-64.9 µs)` / `q=16 +27.5% (-149.6 µs)`，bf16 误差精确 `0.000e+00`，端到端常规 4 题 ABBA **`114.84 → 117.71 T/s (+2.50%)`**）**、`dflash2_selector_walk_kernel` 512 B 栈溢出归零（`0 B`，含 `tools/audit_ptx.py` PTX 零溢出门禁）、`PLE_ngram` 投机验证单核融合快路径（`EXL3_PLE_FAST=1`，稳省 0.52 ms/轮），以及 **纯 Python DMTP 引擎支持**（留库可选：DFlash2-HC + 原生 MTP 前缀、单张 CUDA Graph 4.42× 与 `kv_only` 7.98×，支持与 65K 提案头联用；12GB 主力档默认仍采用单阶段 `DFlash2-CN-V2 + DSpark`）。
 
 ## 2. MoE 专家调度（CPU / GPU 混合）与运行期 LoRA
 
@@ -52,10 +54,10 @@
 | `EXL3_MOE_INT8_PREFILL=1` | INT8 Ragged MoE 预填核（弹性 16K 巨块预填期按 `EXL3_PREFILL_ELASTIC_INT8=1` 自动启用，常规预填默认关闭） |
 | `EXL3_EXPERT_STATS_DIR` | 专家热度档案目录（带防覆写 EMA 与 `snapshot-decay` 保护），可按题材分轨；v0.3.0 合入上游 **`#764`** 排除预填块对解码热专家直方图与档案的污染 |
 
-底层内核与运行期 LoRA（v0.3.0 更新）：
-- **运行期 LoRA 全家桶（合入上游 `#748 / #749 / #750` + 融合 GEMM + `model_init`）**：新增 `lora.cu/cuh` 与 `_ExpertLoRABank`，支持在已捕获的 CUDA Graph 内运行期热挂载/切换/卸载 PEFT LoRA（涵盖密集层、GDN 与 MoE 路由专家批量增量），不挂 LoRA 时零额外开销，卸载后与原模型逐比特一致；命令行可通过 `--lora / --lora_scale` 直接挂载，TabbyAPI 侧通过 `/v1/lora/*` 端点在线控制。
-- **CPU 核**：修复 clang-cl 下 AVX-VNNI 非 VEX 降级，消除 `Rows=2/3` 内循环栈溢写，放开全 `m=1..4` Split-K 与保序 LPT 调度，叠加 v0.3.0 三合一优化持续减低冷专家尾延迟。
-- **GPU 核与上游修复**：`GatedResidual` 解码 MMA 化（`EXL3_GR_DECODE_MMA`）；Tensor Core 2D Sylvester Hadamard（`f5dd6322`，`sm_80+`，提速 1.95×～3.95×）；合入 `77fd6526` 修复 CPU-split 下整行专家均在 CPU 侧时的空行脏输出竞态；合入 `#777` 支持 `BlockSparseMLP` 按投影维回退一致的比特率/码本；修复 `BlockSparseMLP` 预填计数重复清零问题。
+底层内核与运行期 LoRA（v0.3.0～v0.3.2 更新）：
+- **运行期 LoRA 全家桶与 Win10 防 TDR 拆弹（合入上游 `#748 / #749 / #750` + 融合 GEMM + `model_init` + v0.3.2 Win10 修复）**：新增 `lora.cu/cuh` 与 `_ExpertLoRABank`，支持在已捕获的 CUDA Graph 内运行期热挂载/切换/卸载 PEFT LoRA（涵盖密集层、GDN 与 MoE 路由专家批量增量），不挂 LoRA 时零额外开销，卸载后与原模型逐比特一致；v0.3.2 在 Windows WDDM 下禁用 `lora.cu` 的非协作式全 SM 自旋 `grid_barrier_sense` 分支，挂 LoRA 且 `m>8 || R>32` 时安全退回两核路径，消除直连 4K 屏下 DWM 抢占 SM 触发 `nvlddmkm 153` 的隐患；TabbyAPI 侧通过 `/v1/lora/*` 端点在线控制。
+- **CPU 核与异构线程调度**：修复 clang-cl 下 AVX-VNNI 非 VEX 降级，消除 `Rows=2/3` 内循环栈溢写，放开全 `m=1..4` Split-K 与保序 LPT 调度，叠加三合一优化持续减低冷专家尾延迟；v0.3.2 在 `moe_cpu_host.py` 的 `begin_pass()` 中为异步服务端（如 TabbyAPI `AsyncGenerator`）自动将实际驱动推理的 Python 主线程钉扎至 P 核，避免落入 E 核导致单轮增加 `+4.8～+10 ms/r`；`EXL3_MOE_WDDM_FLUSH=1` 在非捕图路径通过 `cudaStreamQuery` 主动冲刷 WDDM 批队列，将 CPU 等待 `data_ready` 自旋延迟由 `9.09` 压至 **`8.40 ms/r`（`-0.69 ms/r`）**；`cpu/moe_mul1_pool.cpp` 新增运行时 CPUID 检测的 Intel **`WAITPKG` (`UMONITOR/UMWAIT`)** 可选轻睡眠开关 `EXL3_MOE_POOL_UMWAIT=<cycles>`（默认 `0` 维持低抖动忙等，需静音/降功耗时可设 `50000`）。
+- **GPU 核、上游补强与一致性修复（v0.3.2 更新）**：`GatedResidual` 解码 MMA 化（`EXL3_GR_DECODE_MMA`）；Tensor Core 2D Sylvester Hadamard（`f5dd6322`）；合入上游 **`#732`**（EXL3 GEMM warp-striped `float4` 规约消 SMEM bank conflict）、**`#589`**（`exl3_gemm` 调用方自有锁 + `exl3_gemm_lock_elements`，单测 30 轮双流并发逐位一致）、**`@d02a8bfe`**（`fewq_grid_y` 封顶 256K 固定图网格削减空退 CTA）；清除 `hc_mix.cu` / `hc_fuse.cuh` 对可变激活的 10 处非相干 `__ldg()` 读（`seppia#290`）；`raw_cuda.py` 新增线程级 `cudaSetDevice` 缓存；合入 `77fd6526`、`#777` 与 `BlockSparseMLP` 预填计数修复；新增 `tools/audit_ptx.py` PTX 零溢出门禁（`sm_89` 全部 43 个关键热核 `0 B` 栈溢出）。
 
 ## 3. 长上下文 KV 与预填（QSA，最长 512K）
 
@@ -70,6 +72,7 @@
 | `EXL3_INT8_PREFILL_MAX_K=8` + `EXL3_PREFILL_SUB_CHUNK=16384` | **`M5-2` 预填解锁（微量化）**：让 30 层 GDN 的 `K=8` 投影走 INT8 Prefill 并与 16K 块对齐免重复切片，GDN 预填耗时 -29.7%，`64K@16K` 提速 +7.0% 至 3,865.5 T/s（16K 净 `ΔKL = +0.00325`，Decode 原精不受影响） |
 | `EXL3_RELAY_CACHE=1` + `EXL3_RELAY_BRIDGE_TOKENS=512` | **`M5-3 RelayCaching` 非严格前缀页面拼接**：为每页维护位置绑定哈希与非侵入后缀索引。修改开头 System Prompt 或编辑文档中段（保持页对齐）时跳过 90%～98% 后续页，仅重算改动页与 512 tok 桥接页即接入旧后缀 QSA 页与尾段 GDN checkpoint，原前缀链零污染。64K 改 System Prompt 由 20.74 s 降至 1.13 s（18.4×），同新提示追问 0.37 s（55.7×） |
 | `EXL3_PREFILL_BOOST_CHUNK=8192` | 独占预填时自动上探 8192 块（OOM 自动回退） |
+| `EXL3_RECURRENT_ASYNC_STASH=1` / `EXL3_RECURRENT_PINNED_SLAB_MB=128` | **有界 Windows 安全异步锁页 GDN 快照池（v0.3.2 合入上游 `#551`）**：默认启用 128 MiB 有界锁页 Slab 池以非阻塞 D2H 保存 30L GDN 检查点，并在 Slab 分配时向 `SpillGuard` 同步登记避免误报；256K 槽位 `28.2K` 长文双针 ABBA 4/4 双针命中、`SpillGuard=False (+0.0 MiB)`，常驻服务端多轮复用后消除同步停顿 |
 | `EXL3_CPU_CACHE_PAGEABLE=auto` | 二级 KV 缓存改用普通可分页内存，0 MiB WDDM 锁页占用，支持 512 MiB 内存池 + 20 GB NVMe 瞬切 |
 
 另含多项底层 QSA / 预填优化（含 v0.3.0 更新）：
@@ -82,6 +85,9 @@
 
 | 开关 / 特性 | 作用与实测效果 |
 | --- | --- |
+| `EXL3_RELEASE_VRAM_COMMIT=1` | **WDDM 显存后备系统 Commit 释放（v0.3.2 新增，`vram_backing.py`）**：绕开 WDDM 1:1 静默提交的私有后备页，经 D3DKMT 零驱逐校验 + `QueryWorkingSetEx` 全页非驻留校验 + 休眠（`PBT_APMSUSPEND`）/借还/卸载自动恢复保护；同进程 ABAB 实证 `0.00%` 掉速，真实 TabbyAPI 进程直接释放 **`-9,756 MiB`**（进程 `PrivateCommit` 由 `~15.4 GiB` 降至 **`5.52 GiB`**） |
+| `EXL3_WDDM_RESERVE_VRAM=1` + `EXL3_WDDM_PAST_BUDGET=1` | **DXGI + NVML 三源显存真值、驻留预订与 `SpillGuard` 安全扩容（v0.3.2 新增，`wddm_vram_guard.py`）**：读取硬件真实空闲显存与 WDDM 扣押量，预订驻留底线并由 `SpillGuard` 实时监测非本地共享显存零增量（配合 QSA 与 GDN 锁页增长统计消除误报）。在 4K 直连桌面下将旗舰 `qwen4-dflash` 从 `split=167`（89 席）稳健扩容至 **`split=155`（101 席，+12 席）**，短文常规均速由 `115.19` 升至 **`121.02 T/s`（`+5.1%`）**，全链路零共享内存溢出（`+0.0 MiB`），69K 弹性预填（`3,244 T/s`）与按需视觉识图三关全部通过 |
+| `EXL3_WIN_DISABLE_POWER_THROTTLING=1` | **Windows 电源节流豁免（v0.3.2 新增，`run_tabby_managed.py`）**：启动时关闭进程 `ProcessPowerThrottling`（EcoQoS 豁免），防止无窗口托盘子进程被系统降频或挤入 E 核，CPU MoE 带宽从 `39.8` 稳在 **`46.9～47.8 GB/s`** |
 | **Windows N-gram 解码异步预取修复（v0.3.0 合入上游 `#776`）** | 修复 Windows 下 N-gram 行表在内联读取后异步预取永久失活的隐蔽 bug。正常 `T=1.0` 暖盘 ABA 实测单轮净省 `-3.09 ms/r`，吞吐直接从 `85.54` 跃升至 **`95.42 T/s`（+11.6%）**，严格逐比特无损 |
 | `EXL3_STLOADER_NOBUF=1` | **Win32 多线程 `FILE_FLAG_NO_BUFFERING` 无缓冲直读**：加载多 GB 模型时绕过 Windows Standby 文件页缓存（含 4K 零拷贝快路、4 MiB 对齐中转缓冲与非 4K EOF 安全降级）。全 35B 前向 `logits_max_diff = 0.0`；加载完仍保留 9～10 GiB 干净物理页，不灌爆 Standby、不打碎 2 MiB 连续大页 |
 | `EXL3_GR_WEIGHT_QUANT=fp8`（或 `int8`） | **`M7-2` 全 81 处 `GatedResidual` 在线 8-bit 压缩（微量化）**：加载期毫秒级量化 `proj_h / upx_h`，无需改模型文件，立省约 **326 MiB 显存**（多塞 5～7 席 GPU 热专家），全模型净 `ΔKL` 仅 0.006～0.007（小于 A/A 噪声基底） |
@@ -109,7 +115,7 @@
 | --- | --- |
 | `LocalLLM_Tray.ps1` + `本地LLM开关.vbs` | 系统托盘程序：托管 llama-swap，平时 0 显存，按需加载、10 分钟闲置卸载；右键切换档位、卸载、暂停自动加载、一键直达活跃 TabbyAPI 状态监控页（`/ui/status.html`）、开机自启。v0.3.0 移除了 WinForms 定时器中 4 处 `.GetNewClosure()` 改为 `Tag` / `-Context` 传参，根治后台轮询偶发 `$script:State` 丢失导致 `property 'BusyAction' cannot be found` .NET 崩溃弹窗的问题 |
 | `llama-swap.example.yaml` | 7 个基于公开 4.22bpw 主模型的完整档位：`qwen4-256k`、`qwen4-dflash`、`qwen4-dflash-512k`、`qwen4-dflash-lite`、`qwen4-lite`、`qwen4-eco`、`qwen4-mini` |
-| `run_tabby_managed.py` | 启动前按实时可用内存自动护航锁页上限；空闲后按 `warm_start_prompts.json` 静音预热前缀缓存 |
+| `run_tabby_managed.py` | 启动前豁免 Windows 电源节流（EcoQoS）、按实时可用内存自动护航锁页上限；空闲后按 `warm_start_prompts.json` 静音预热前缀缓存 |
 | `stop_tabby_graceful.py` | 停机前先调用卸载接口，确保专家热度档案安全落盘 |
 | `build_exllamav3.ps1` | Windows 本地编译脚本（含过长路径检测提示） |
 
@@ -129,4 +135,8 @@
 - **原版 `Regret-Gated`（`top1-top2 <= G`）有损宽松验证**：未约束草稿词自身遗憾，在 `T=0` 代码放行 `8.12 nats` 错词致语法错、在 `T=0.7` 中文把目标自评 PPL 从 `1.554` 打崩至 `2.731`
 - **`ECHO` 2 枝浅树投机验证**：在 `M6-1` 最大耦合 + `DSpark` 双边夹逼下，双枝验证开销吃掉全部 `E[L]` 收益，纯净 ABBA 吞吐落后热态基线
 - **`lm_head` 无损 MIPS 剪枝 / 深层孪生冷专家替代 / DFlash2 单会话在线 LoRA TTT**：2048D 球面残差过大仅跳过 0.08%；256 专家高度正交合并反涨 +6.96% PPL；在线 TTT 20 步即过拟合且多占 2.28 GiB 显存
+- **`NS-09`（等 CPU 空泡发预取核预热 48 MiB L2）与 `seppia#281`（Ada L2 持久钉扎 30L GDN 状态池）**：对称 ABBA 实证 `moe_dense_prefetch_kernel (12 MiB)` 反而挤占共享 L2 且叠 40 次内核开销，令常规 4 题净亏 `-1.68%`（`+0.34 ms/r`）、代码编辑净慢 `+2.39 ms/r`；Ada 48 MiB L2 持久钉扎在 120 MiB MoE 流量冲刷下 `q=8` 仅省 `31.4 µs`（占整轮 `0.15%`），`q=16` 设 `30–32 MiB` 持久区反亏 **`+162～+262 µs (-10%～-14%)`**，均已彻底清理不合入
+- **`NS-11`（强降 `cudaLimitStackSize` 回收驱动栈显存）**：本机全周期实测驱动栈稳在 `1024 B` 无静默泄漏，强降 `512 B` 反触发 `c10_cuda` 异常
+- **双阶段位平面主头剪枝（`S1`）与反转 `LOD-K3` 压深主力**：现役 EXL3 `K=8 lm_head` 仅占 `1.11～1.15 ms/r`，4-bit Cauchy-Schwarz 严格无损幸存率高达 `99.94%`，收益极微；全专家压 `K=3` 最低净 `ΔKL` 仍有 `0.027～0.058`，旗舰档维持 100% 原精 `4.22bpw`
+- **四条实测红线（避免误配掉速/崩溃）**：① Win10 WDDM 下 `EXL3_MOE_SHARED_STREAM=1` 必亏 `+1.01 ms/r`；② `BurstEdit` 宽窗硬上限 `M=16 (draft=15)`，`M=24/32` 会跌出快核暴跌；③ `split=155` 下 `EXL3_PREFILL_ELASTIC_LEND_MB` 保持 `2560`（拉至 `3200` 强开 16K 巨块会在 69K 尾部触发 `Xid 13`）；④ Windows 本地编译必须携带 `EXL3_MOE_CLANG_CL=clang-cl.exe`（漏传会退回 MSVC `cl.exe` 令 `avx2_sk` 从 `41.5` 暴跌至 `6.0 GB/s`）
 - **CPU 次热专家预解包成 INT8/INT16 存内存 / `EXL3_MOE_SHARED_STREAM=1` / SwiftSpec 多流并发 / `top_k` 16→32 / 同挂 MTP+DFlash2 / `sparse_draft_head`**：在本机 12GB WDDM 环境下同步税、带宽墙或显存代价均大于收益

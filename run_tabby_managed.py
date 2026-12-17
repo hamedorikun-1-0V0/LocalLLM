@@ -231,7 +231,33 @@ def _maybe_start_warm_start(argv: list[str]):
     th.start()
 
 
+def _disable_windows_power_throttling():
+    """Exempt headless tray-managed TabbyAPI from Windows 10/11 EcoQoS execution-speed
+    throttling and E-core drift on hybrid CPUs (Infernix power_throttling.cpp, strictly lossless)."""
+    if os.name != "nt":
+        return
+    if os.environ.get("EXL3_WIN_DISABLE_POWER_THROTTLING", "1").strip().lower() in ("", "0", "false", "off"):
+        return
+    try:
+        class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+            _fields_ = [
+                ("Version", ctypes.c_ulong),
+                ("ControlMask", ctypes.c_ulong),
+                ("StateMask", ctypes.c_ulong),
+            ]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
+        k32.SetProcessInformation.restype = ctypes.c_int
+        st = _PROCESS_POWER_THROTTLING_STATE(Version=1, ControlMask=1, StateMask=0)
+        if k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(st), ctypes.sizeof(st)):
+            print("[managed-guard] Windows ProcessPowerThrottling disabled (EcoQoS exempt)", flush=True)
+    except Exception:
+        pass
+
+
 def main():
+    _disable_windows_power_throttling()
     _apply_pinned_ram_headroom_guard()
     _maybe_start_warm_start(sys.argv[1:])
 
