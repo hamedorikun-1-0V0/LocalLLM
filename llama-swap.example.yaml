@@ -1,6 +1,7 @@
 # 模板文件：setup.ps1 会把下面路径里的默认安装目录替换成你的实际目录，生成 llama-swap.yaml。
 # 各档的 split / 锁页 / KV 页数是按 RTX 4070 Ti 12GB + 32GB 内存调的，别的机器需要自己调整。
 # EXL3_DRAFT_PROPOSAL_HEAD 若指向的 65K 4-bit 提案头文件不存在，引擎会自动平滑回退到目标模型 lm_head。
+# DFlash2 档位默认指向 v0.3.4 附带的 Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw；若继续沿用旧版 V2，直接修改 --draft-model-name 即可。
 #
 # llama-swap configuration for local Qwen4-35B-N20B-A3B Uncensored (EXL3)
 # Default state on startup: NO model loaded (0 MB VRAM, 0 MB model RAM)
@@ -24,7 +25,7 @@ performance:
 models:
   "qwen4-256k":
     name: "Qwen4-35B Uncensored (256K + 原生MTP + 懒加载识图)"
-    description: "主力中文思考档：显存瘦身+M7-2 FP8残差(余~2.5G) + Vision按需0MiB懒加载 + 256K懒扩容/软页帽384 + 弹性16K巨块预填(含缓冲归还7.57x加速) + CPU三合一(VNNI_PAIR/PREFETCH/JOIN) + M5-2 GDN K=8 INT8 + M5-3 RelayCaching + Win32无缓冲直读 + 自适应2-Hit动态换槽 + 短追问CPU直通 + C++ 4-way TinyLFU PLE缓存 + 原生6-bit MTP + 512M零锁页KVMem/SSD + split=180"
+    description: "主力中文思考档：显存瘦身+M7-2 FP8残差(余~2.5G) + Vision按需0MiB懒加载 + 256K懒扩容/软页帽384 + 弹性16K巨块预填(含缓冲归还7.57x加速) + BOOST-13批换槽避让CPU窗 + BOOST-03弹性解码增益热槽 + CPU三合一(VNNI_PAIR/PREFETCH/JOIN) + M5-2 GDN K=8 INT8 + M5-3 RelayCaching + Win32无缓冲直读 + 自适应2-Hit动态换槽 + 短追问CPU直通 + C++ 4-way TinyLFU PLE缓存 + 原生6-bit MTP + 512M零锁页KVMem/SSD + split=180"
     aliases:
       - "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
       - "qwen4"
@@ -50,7 +51,7 @@ models:
       - "EXL3_MOE_HOST_CORES=2"
       - "EXL3_HOST_MEM_RESERVE_MB=0"
       - "EXL3_MOE_CPU_PROMOTE=2"
-      - "EXL3_MOE_PROMOTE_STAGGER=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
@@ -117,8 +118,8 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash":
-    name: "Qwen4-35B Uncensored (256K + DFlash2-V2 旗舰原精档)"
-    description: "全精 4.22bpw 旗舰极速档 v0.3.3 (101 GPU席/余~1.0~1.5G物理显存)：S3 WDDM真值预订+SpillGuard扩容至split=155(+12席) + S2释放~9.8G系统Commit + S5 BurstEdit H=15代码爆发 + S7 65K提案头v2(33控制符+1024行动态OOV环) + 单Warp融合最大耦合核/MoE换槽C++全栈/64M词表RAM缓存/矢量化QSA(常规~129 T/s) + NA-01自适应GDN单Warp核 + S9电源节流豁免与WDDM冲刷 + M7-2 FP8残差 + 弹性16K巨块预填 + M5-3 RelayCaching + 512M零锁页KVMem/SSD + split=155"
+    name: "Qwen4-35B Uncensored (256K + DFlash2-V3 旗舰原精档)"
+    description: "全精 4.22bpw 旗舰极速档 v0.3.4 (101基座+BOOST-03自动弹性+10~12席热槽/常规~140 T/s/BurstEdit~216 T/s)：BOOST-13避让CPU窗Warp-per-Tile批换槽 + NS-12 e2e_tv精炼DFlash2-CN-V3 + NS-07异步前瞻起草AsyncDraftAhead(SSE+14%) + BOOST-03预填零磁盘自动吐回/恢复 + WDDM压力看门狗与全栈稳定性加固 + S3 WDDM真值预订(split=155) + S2释放~9.8G Commit + S5 BurstEdit H=15 + S7 65K提案头v2/OOV环 + 单Warp最大耦合核/64M词表缓存/矢量化QSA + M7-2 FP8残差 + 弹性16K巨块预填 + M5-3 RelayCaching + Vision按需懒加载 + 512M零锁页KVMem/SSD"
     useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
@@ -141,7 +142,7 @@ models:
       - "EXL3_MOE_HOST_CORES=2"
       - "EXL3_HOST_MEM_RESERVE_MB=0"
       - "EXL3_MOE_CPU_PROMOTE=2"
-      - "EXL3_MOE_PROMOTE_STAGGER=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
@@ -222,15 +223,15 @@ models:
       --cpu-moe-pinned-arena true
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
-      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
       --draft-num-tokens 8
       --dynamic-draft true
       --draft-confidence 0.4
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash-512k":
-    name: "Qwen4-35B Uncensored (512K 超长文档 + DFlash2-V2 + 弹性16K预填)"
-    description: "512K 超长上下文专档（适配公开 4.22bpw 主模型，4,4 旋转量化 KV 512K 全满仅 2.81G 锁页）：65K 4-bit 无损草稿提案头 + CPU 三合一 + >=48K 冷预填自动借出 2.5G 热专家显存触发 16K 巨块 + M5-1/M5-2 INT8 + 全量 FP16 QSA 预反量化，预填结束缓冲归还收回进 DFlash2 解码；短对话零触发零开销 + M5-3 RelayCaching + Win32 无缓冲直读 + 自适应换槽 + split=172"
+    name: "Qwen4-35B Uncensored (512K 超长文档 + DFlash2-V3 + 弹性16K预填)"
+    description: "512K 超长上下文专档（适配公开 4.22bpw 主模型，4,4 旋转量化 KV 512K 全满仅 2.81G 锁页）：DFlash2-CN-V3 + 65K 4-bit 无损草稿提案头 + BOOST-13批换槽 + NS-07异步前瞻起草 + BOOST-03弹性解码热槽 + CPU 三合一 + >=48K 冷预填自动借出 2.5G 热专家显存触发 16K 巨块 + M5-1/M5-2 INT8 + 全量 FP16 QSA 预反量化，预填结束缓冲归还收回进 DFlash2 解码；短对话零触发零开销 + M5-3 RelayCaching + Win32 无缓冲直读 + 自适应换槽 + split=172"
     aliases:
       - "qwen4-512k"
     useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
@@ -255,7 +256,7 @@ models:
       - "EXL3_MOE_HOST_CORES=2"
       - "EXL3_HOST_MEM_RESERVE_MB=0"
       - "EXL3_MOE_CPU_PROMOTE=2"
-      - "EXL3_MOE_PROMOTE_STAGGER=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
@@ -336,15 +337,15 @@ models:
       --cpu-moe-pinned-arena true
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
-      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
       --draft-num-tokens 8
       --dynamic-draft true
       --draft-confidence 0.4
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash-lite":
-    name: "Qwen4-35B Uncensored (256K + DFlash2-V2 省内存极速档)"
-    description: "省内存极速代码/Agent思考档(余~2.1G显存/仅~10.6G内存)：65K 4-bit无损草稿提案头 + CPU三合一 + 3-Tier锁页6G+ColdPool K_e(24槽) + M7-2 FP8残差 + 弹性16K预填(含缓冲归还) + M5-2/M5-3 + Win32无缓冲直读 + 自适应2-Hit换槽 + 短追问CPU直通 + Vision按需懒加载 + DFlash2单图CUDA Graph + Repo/Session SAM + split=172"
+    name: "Qwen4-35B Uncensored (256K + DFlash2-V3 省内存极速档)"
+    description: "省内存极速代码/Agent思考档(余~2.1G显存/仅~10.6G内存)：DFlash2-CN-V3 + 65K 4-bit无损草稿提案头 + BOOST-13批换槽 + NS-07异步前瞻起草 + CPU三合一 + 3-Tier锁页6G+ColdPool K_e(24槽) + M7-2 FP8残差 + 弹性16K预填(含缓冲归还) + M5-2/M5-3 + Win32无缓冲直读 + 自适应2-Hit换槽 + 短追问CPU直通 + Vision按需懒加载 + DFlash2单图CUDA Graph + Repo/Session SAM + split=172"
     useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
@@ -368,7 +369,7 @@ models:
       - "EXL3_MOE_HOST_CORES=2"
       - "EXL3_HOST_MEM_RESERVE_MB=0"
       - "EXL3_MOE_CPU_PROMOTE=2"
-      - "EXL3_MOE_PROMOTE_STAGGER=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
@@ -445,7 +446,7 @@ models:
       --cpu-moe-pinned-arena true
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
-      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
       --draft-num-tokens 8
       --dynamic-draft true
       --draft-confidence 0.4
@@ -476,7 +477,7 @@ models:
       - "EXL3_MOE_HOST_CORES=2"
       - "EXL3_HOST_MEM_RESERVE_MB=0"
       - "EXL3_MOE_CPU_PROMOTE=2"
-      - "EXL3_MOE_PROMOTE_STAGGER=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
@@ -557,7 +558,7 @@ models:
       - "EXL3_MOE_HOST_CORES=2"
       - "EXL3_HOST_MEM_RESERVE_MB=0"
       - "EXL3_MOE_CPU_PROMOTE=2"
-      - "EXL3_MOE_PROMOTE_STAGGER=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
       - "EXL3_MOE_CPU_VNNI_PAIR=1"
@@ -620,7 +621,7 @@ models:
       --cpu-moe-split-experts 240
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
-      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
       --draft-num-tokens 8
       --dynamic-draft true
       --draft-confidence 0.4
@@ -712,7 +713,7 @@ models:
       --cpu-moe-offload-layers 40
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
-      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V2-EXL3-5.0bpw
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
       --draft-num-tokens 8
       --dynamic-draft true
       --draft-confidence 0.4
