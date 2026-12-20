@@ -73,7 +73,9 @@ sampling:
   override_preset: safe_defaults
 
 memory:
-  sysmem_recurrent_cache: 256
+  # On-demand pageable RAM for paired GDN+DFlash2 SWA checkpoints (~41.9 MiB each);
+  # 1024 MiB holds ~24 checkpoints so long multimodal turns never evict earlier anchors
+  sysmem_recurrent_cache: 1024
   # Pageable under EXL3_QSA_KV_SYSMEM=1 (EXL3_CPU_CACHE_PAGEABLE=auto -> 0 MiB WDDM pinned quota);
   # 512 MiB holds ~204 pages (~52K tokens) of 8,6 QSA KV for instant multi-session switching
   sysmem_kv_cache: 512
@@ -81,7 +83,8 @@ memory:
   disk_cache_size: 20480
   disk_cache_flush_on_idle: true
   disk_cache_checkpoint_interval: 4096
-  sysmem_multimodal_cache: 256
+  # On-demand pageable RAM for image embeddings (0 MiB when text-only; ~115 high-res pages at 1024 MiB)
+  sysmem_multimodal_cache: 1024
   cuda_malloc_async: true
 
 developer:

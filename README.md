@@ -63,13 +63,13 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install -r src\exllamav3\requirements.txt
 
 # 3. 安装打过补丁的 ExLlamaV3：从 Releases 下载最新版预编译包
-.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm0351.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
+.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm0352.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
 
 # 4. 安装 TabbyAPI
 .\.venv\Scripts\python -m pip install -e src\tabbyAPI
 ```
 
-- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系（`sm_86 / sm_89 / sm_120+PTX`）。**从 v0.3.4 及更早版本升级到 v0.3.5.1 必须同时完成两步**：① 安装新 wheel（C++/CUDA 新增 AVX-VNNI 8 行零溢出核、Intel P/E 异构双门铃、单核融合 `topk+issue` 与 GPU `wait+collect`、Ada `bsz=2` MMA 与空行掩码快退；v0.3.5.1 热修补齐 `vram_backing` / `BOOST-03` 的无条件 DXGI `local_budget` 留白硬护栏与驱逐熔断锁）；② 在 `src\tabbyAPI` 重打本版更新后的 `patches\tabbyAPI.patch`（新增 `F3` 256-tok 系统提示词页边界对齐、跨系统修改精确回放次级索引，以及不可恢复 CUDA Context 错误自动退出防 `503` 占坑，共 14 个补丁文件）。若已是 `v0.3.5`，直接覆盖安装 `v0.3.5.1` wheel、重打 `tabbyAPI.patch` 并同步更新 `LocalLLM_Tray.ps1`（新增 `-watch-config` 自动热重载）即可。
+- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系（`sm_86 / sm_89 / sm_120+PTX`）。**从 v0.3.4 及更早版本升级到 v0.3.5.2 必须同时完成两步**：① 安装新 wheel（C++/CUDA 新增 AVX-VNNI 8 行零溢出核、Intel P/E 异构双门铃、单核融合 `topk+issue` 与 GPU `wait+collect`、Ada `bsz=2` MMA 与空行掩码快退；v0.3.5.1/v0.3.5.2 纯 Python 热修补齐 `vram_backing` / `BOOST-03` 的无条件 DXGI `local_budget` 留白硬护栏、驱逐熔断锁、`BOOST-03` 224 MiB 初始化留白与 `MMEmbedding.reassign_index()`）；② 在 `src\tabbyAPI` 重打本版更新后的 `patches\tabbyAPI.patch`（含 `F3` 256-tok 系统提示词页对齐、致命 CUDA 自动退出防 `503` 占坑、单次请求多图批量共享视觉塔装卸与同进程稳定多模态 ID 复用，共 16 个补丁文件）。若已是 `v0.3.5 / v0.3.5.1`，直接覆盖安装 `v0.3.5.2` wheel、重打 `tabbyAPI.patch`，并建议将 `src\tabbyAPI\config.yml` 中的 `sysmem_recurrent_cache` 与 `sysmem_multimodal_cache` 均扩至 `1024`（见 `tabby_config.example.yml`）即可。
 - 建议同步在 `llama-swap.yaml` 中为全部档位添加 `EXL3_ASYNC_THREAD=1`（开启 Windows WDDM 混合异步预填分流），并将旗舰档 `qwen4-dflash` 调整为 `--cpu-moe-split-experts 165` + `EXL3_MOE_DECODE_BOOST_SLOTS=16`（相比旧 `split=155` 启动多留 ~600 MiB 显存余量，防 4K 桌面拒载并在 32K/64K 预填恢复满速 8K/16K 巨块，解码席位基本持平）；草稿模型与 65K 提案头 v2 与 v0.3.4 相同，已下载则无需重复下载。
 - 第 4 步装 TabbyAPI 时**不要**带 `[cu13]` 之类的 extra，否则会装上官方的 ExLlamaV3，覆盖掉补丁版本。
 
@@ -89,8 +89,8 @@ py -3.12 -m venv .venv
 配置模板默认使用公开可下载的模型：
 
 - 主模型：`Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8`（需自行下载，不在本仓库）
-- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw`（推荐），在 [Releases v0.3.5.1](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.5.1)（与 v0.3.4 / v0.3.5 文件一致）下载。它在 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 中文蒸馏版（V2）的基础上，进一步使用精确 $-\nabla E[L]$ 损失（`e2e_tv`）端到端精炼并量化为 EXL3 5.0bpw（Apache-2.0，压缩包内含详细改动说明），14 题未见 OOD 对称 ABBA 4/4 全胜 V2，中文接受长度再涨 `+5.18%`；如需沿用旧版 `V2` 仍可从 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 获取
-- 独立 65K 4-bit 草稿提案头 v2（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.5.1](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.5.1)（与 v0.3.2～v0.3.5 文件一致）下载 `Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip` 解压覆盖到 `models\` 目录。v2 在中英高频词表基础上强制补齐了 Qwen4 分词器全部 33 个特殊与控制符（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
+- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw`（推荐），在 [Releases v0.3.5.2](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.5.2)（与 v0.3.4～v0.3.5.1 文件一致）下载。它在 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 中文蒸馏版（V2）的基础上，进一步使用精确 $-\nabla E[L]$ 损失（`e2e_tv`）端到端精炼并量化为 EXL3 5.0bpw（Apache-2.0，压缩包内含详细改动说明），14 题未见 OOD 对称 ABBA 4/4 全胜 V2，中文接受长度再涨 `+5.18%`；如需沿用旧版 `V2` 仍可从 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 获取
+- 独立 65K 4-bit 草稿提案头 v2（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.5.2](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.5.2)（与 v0.3.2～v0.3.5.1 文件一致）下载 `Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip` 解压覆盖到 `models\` 目录。v2 在中英高频词表基础上强制补齐了 Qwen4 分词器全部 33 个特殊与控制符（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
 
 将模型目录与提案头文件放到 `models\` 下。若改用其他模型或自行二次压制的轻量化模型（见 `FEATURES.md` 中的保浅压深 `LOD-K3` 思路），修改 `llama-swap.yaml` 中的 `useModelName`、`--cpu-moe-split-experts` 与 `src\tabbyAPI\config.yml` 中的 `model_name` 即可。
 

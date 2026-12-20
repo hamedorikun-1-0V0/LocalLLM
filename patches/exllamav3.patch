@@ -21316,7 +21316,7 @@ index c7addf3d..b6c6ac05 100644
 +        )
 +
 diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
-index 736f7a51..31f3c543 100644
+index 736f7a51..9f9106f2 100644
 --- a/exllamav3/generator/generator.py
 +++ b/exllamav3/generator/generator.py
 @@ -16,7 +16,7 @@ from ..util.memory import malloc_trim
@@ -21902,17 +21902,17 @@ index 736f7a51..31f3c543 100644
 +            return 0
 +        t0 = time.perf_counter()
 +        try:
-+            # At init (before first decode captures DFlash2/GDN graphs ~150 MiB resident / ~190 MiB
-+            # peak), reserve enough NVML headroom so first-round graph capture stays safely above
-+            # the 384 MiB WDDM commit-release watchdog floor and settles right near base_nvml (480 MiB).
++            # At init (before first decode captures DFlash2/GDN/QSA graphs ~180-200 MiB real footprint),
++            # reserve enough NVML/DXGI headroom so first-round graph capture stays comfortably above
++            # the 384 MiB WDDM commit-release watchdog floor instead of triggering immediate commit restore.
 +            if reason == "init" and not os.environ.get("EXL3_MOE_DECODE_BOOST_BUDGET_MB"):
 +                base_nvml = float(os.environ.get("EXL3_MOE_DECODE_BOOST_NVML_FLOOR_MB", "480"))
 +                base_cuda = float(os.environ.get("EXL3_MOE_DECODE_BOOST_CUDA_FLOOR_MB", "160"))
 +                base_local = float(os.environ.get("EXL3_MOE_DECODE_BOOST_LOCAL_FLOOR_MB", "256"))
 +                try:
-+                    init_nvml_margin = float(os.environ.get("EXL3_MOE_DECODE_BOOST_INIT_MARGIN_MB", "144"))
++                    init_nvml_margin = float(os.environ.get("EXL3_MOE_DECODE_BOOST_INIT_MARGIN_MB", "224"))
 +                except ValueError:
-+                    init_nvml_margin = 144.0
++                    init_nvml_margin = 224.0
 +                slots, nbytes = model.activate_decode_boost_slots(
 +                    nvml_min_free_mb = base_nvml + max(0.0, init_nvml_margin),
 +                    cuda_min_free_mb = base_cuda + 80.0,
@@ -38249,6 +38249,42 @@ index 39645036..5735220a 100644
              return False
          if self.probe_interval and self.rounds % self.probe_interval == 0:
              return "probe"
+diff --git a/exllamav3/tokenizer/mm_embedding.py b/exllamav3/tokenizer/mm_embedding.py
+index af9e571e..8042949c 100644
+--- a/exllamav3/tokenizer/mm_embedding.py
++++ b/exllamav3/tokenizer/mm_embedding.py
+@@ -108,6 +108,31 @@ class MMEmbedding:
+         self.token_string = token_string
+         self.token_list = token_string[0].tolist()
+ 
++    def reassign_index(self, first_index: int, update_alias: bool = True):
++        """Re-anchor this embedding to an existing placeholder token range within the same process.
++
++        Used by caches when a previously evicted image with identical content and token length is
++        re-encoded so KV prefix hashes and turn caches remain unbroken.
++        """
++        new_first = int(first_index)
++        if new_first < FIRST_MM_EMBEDDING_INDEX:
++            raise ValueError(f"first_index must be >= {FIRST_MM_EMBEDDING_INDEX}, got {new_first}")
++        old_first = self.first_index
++        if new_first == old_first:
++            return
++        old_last = self.last_index
++        old_default_alias = f"<$EMB_{old_first}$>"
++        delta = new_first - old_first
++        self.first_index = new_first
++        self.last_index = new_first + self.mm_length
++        if update_alias and self.text_alias == old_default_alias:
++            self.text_alias = f"<$EMB_{self.first_index}$>"
++        if self.token_string is not None:
++            m = (self.token_string >= old_first) & (self.token_string < old_last)
++            self.token_string = self.token_string.clone()
++            self.token_string[m] += delta
++            self.token_list = self.token_string[0].tolist()
++
+     def token_list_at(self, position: int) -> list[int]:
+         """Token ids to splice in when the embedding's first emitted row lands at prompt
+         position `position`: the whole token_list, or, for aligned embeddings, the suffix that
 diff --git a/exllamav3/tokenizer/tokenizer.py b/exllamav3/tokenizer/tokenizer.py
 index bab4d9d0..be4353d7 100644
 --- a/exllamav3/tokenizer/tokenizer.py
@@ -47404,10 +47440,10 @@ index 00000000..3ff8b587
 +    print("OK: test_gold_miner_s5 (3/3)", flush=True)
 diff --git a/tests/util/test_gold_miner_s6.py b/tests/util/test_gold_miner_s6.py
 new file mode 100644
-index 00000000..3476d8d1
+index 00000000..e6dc1ec4
 --- /dev/null
 +++ b/tests/util/test_gold_miner_s6.py
-@@ -0,0 +1,946 @@
+@@ -0,0 +1,1028 @@
 +"""
 +Deterministic 0-ULP unit tests for Gold Miner Season 6 (Wave-7):
 +  1. Route 1A: pinned_host_alloc_guard power-of-two sizing, exception rollback, no over-credit.
@@ -48344,6 +48380,87 @@ index 00000000..3476d8d1
 +    print("[PASS] test_r4_wddm_local_budget_eviction_latch_and_boost_guard", flush=True)
 +
 +
++def test_r5_mm_reassign_and_boost_init_margin():
++    """Verify MMEmbedding.reassign_index keeps placeholder IDs/aliases/token_list atomic and
++    Generator._activate_decode_boost(reason='init') reserves 224 MiB default init margin."""
++    import os
++    from types import SimpleNamespace
++    from unittest.mock import patch
++    from exllamav3.tokenizer.mm_embedding import MMEmbedding, FIRST_MM_EMBEDDING_INDEX
++    from exllamav3.generator.generator import Generator
++
++    # 1) MMEmbedding.reassign_index atomic update
++    emb_tensor = torch.randn(4, 16, dtype=torch.float16)
++    tok_str = torch.tensor([[101, -1, -1, -1, -1, 102]], dtype=torch.long)
++    mme1 = MMEmbedding(embeddings=emb_tensor, token_string=tok_str.clone())
++    orig_first = mme1.first_index
++    orig_alias = mme1.text_alias
++    orig_list = list(mme1.token_list)
++
++    mme2 = MMEmbedding(embeddings=emb_tensor.clone(), token_string=tok_str.clone())
++    assert mme2.first_index != orig_first
++    assert mme2.text_alias != orig_alias
++    mme2.reassign_index(orig_first)
++    assert mme2.first_index == orig_first
++    assert mme2.last_index == orig_first + 4
++    assert mme2.text_alias == orig_alias
++    assert mme2.token_list == orig_list
++    assert mme2.token_list_at(0) == orig_list
++
++    # Custom text_alias must stay untouched
++    mme_custom = MMEmbedding(
++        embeddings=emb_tensor.clone(),
++        token_string=tok_str.clone(),
++        text_alias="<custom_img>",
++    )
++    mme_custom.reassign_index(orig_first)
++    assert mme_custom.first_index == orig_first
++    assert mme_custom.text_alias == "<custom_img>"
++    assert mme_custom.token_list == orig_list
++
++    # Invalid index below FIRST_MM_EMBEDDING_INDEX must raise
++    raised = False
++    try:
++        mme2.reassign_index(FIRST_MM_EMBEDDING_INDEX - 1)
++    except ValueError:
++        raised = True
++    assert raised, "reassign_index must reject index < FIRST_MM_EMBEDDING_INDEX"
++
++    # 2) Generator._activate_decode_boost(reason='init') default 224 MiB margin
++    captured = {}
++
++    class DummyModel:
++        def activate_decode_boost_slots(self, **kwargs):
++            captured.update(kwargs)
++            return 0, 0
++
++    g = object.__new__(Generator)
++    g._decode_boost_supported = True
++    g._decode_boost_active = False
++    g._decode_boost_modules = []
++    g._elastic_prefill_active = False
++    g.model = DummyModel()
++
++    env_clean = {
++        k: v for k, v in os.environ.items()
++        if k not in (
++            "EXL3_MOE_DECODE_BOOST_BUDGET_MB",
++            "EXL3_MOE_DECODE_BOOST_NVML_FLOOR_MB",
++            "EXL3_MOE_DECODE_BOOST_CUDA_FLOOR_MB",
++            "EXL3_MOE_DECODE_BOOST_LOCAL_FLOOR_MB",
++            "EXL3_MOE_DECODE_BOOST_INIT_MARGIN_MB",
++        )
++    }
++    with patch.dict(os.environ, env_clean, clear=True):
++        g._activate_decode_boost(reason="init")
++
++    assert captured.get("nvml_min_free_mb") == 704.0, f"Expected 480+224=704.0, got {captured}"
++    assert captured.get("cuda_min_free_mb") == 240.0, f"Expected 160+80=240.0, got {captured}"
++    assert captured.get("local_min_headroom_mb") == 480.0, f"Expected 256+224=480.0, got {captured}"
++
++    print("[PASS] test_r5_mm_reassign_and_boost_init_margin", flush=True)
++
++
 +if __name__ == "__main__":
 +    test_1a_pinned_guard()
 +    test_2a_fused_topk_issue_bit_exact()
@@ -48354,6 +48471,7 @@ index 00000000..3476d8d1
 +    test_r4_async_generator_thread_ordering_and_prio()
 +    test_r4_wddm_prefill_chunk_guard()
 +    test_r4_wddm_local_budget_eviction_latch_and_boost_guard()
++    test_r5_mm_reassign_and_boost_init_margin()
 diff --git a/tests/util/test_gold_miner_v031.py b/tests/util/test_gold_miner_v031.py
 new file mode 100644
 index 00000000..67f69e2a

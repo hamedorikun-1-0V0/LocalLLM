@@ -504,7 +504,7 @@ index 0ffd17c..e23e55a 100644
                      []
                      if in_reasoning and not (phases.engine_trigger or phases.gated)
 diff --git a/backends/exllamav3/vision.py b/backends/exllamav3/vision.py
-index c2cd150..50ee8bf 100644
+index c2cd150..0f65e18 100644
 --- a/backends/exllamav3/vision.py
 +++ b/backends/exllamav3/vision.py
 @@ -1,9 +1,14 @@
@@ -522,22 +522,112 @@ index c2cd150..50ee8bf 100644
  from common.optional_dependencies import dependencies
  from common.image_util import get_image
  from common.logger import xlogger
-@@ -132,11 +137,88 @@ async def get_image_embedding_exl3(
-         return embedding, True
+@@ -17,6 +22,7 @@ if TYPE_CHECKING:
+     from backends.exllamav3.model import ExllamaV3Container
  
-     image = await get_image(url)
--    embedding = container.vision_model.get_image_embeddings(
--        tokenizer=container.tokenizer,
--        image=image,
--        text_alias=None,
+ DEFAULT_CACHE_MB = 1024
++MAX_STABLE_INDEX_ENTRIES = 8192
+ 
+ 
+ def image_key(url: str) -> bytes:
+@@ -31,6 +37,27 @@ def embedding_nbytes(embedding) -> int:
+     return sum(t.numel() * t.element_size() for t in tensors if t is not None)
+ 
+ 
++def _embedding_content_fingerprint(embedding) -> bytes:
++    """Content digest of an MMEmbedding's tensors and geometry so re-encoded images only reuse
++    an earlier placeholder token ID range when their encoded contents and shape match."""
 +
-+    # Elastic micro-lending for low-VRAM vision encoding: when physical free VRAM is tight
-+    # (and user has not manually lent VRAM out), temporarily lend ~960 MiB of MoE expert slabs
-+    # back to Windows WDDM so vision encoding never OOMs, then reclaim immediately afterwards.
++    h = blake2b(digest_size=16)
++    h.update(f"{getattr(embedding, 'mm_length', 0)}:{getattr(embedding, 'full_length', 0)}:".encode("ascii"))
++    h.update(repr(getattr(embedding, "grid_thw", None)).encode("ascii"))
++    h.update(repr(getattr(embedding, "mrope_merge_size", None)).encode("ascii"))
++    tensors = [getattr(embedding, "embeddings", None)]
++    tensors += list(getattr(embedding, "deepstack_embeddings", None) or [])
++    for t in tensors:
++        if t is None:
++            h.update(b"\x00")
++            continue
++        h.update(f"{tuple(t.shape)}:{t.dtype}".encode("ascii"))
++        cpu_t = t.detach().cpu().contiguous()
++        raw = memoryview(cpu_t.reshape(-1).view(torch.uint8).numpy())
++        h.update(raw)
++    return h.digest()
++
++
+ class ImageEmbeddingCache:
+     """
+     LRU cache of image embeddings keyed by image URL, bounded by the storage size
+@@ -40,10 +67,17 @@ class ImageEmbeddingCache:
+     context with more images than the budget holds is cached only as far as the
+     budget allows, instead of every image evicting the previous one and defeating
+     the cache for the whole context on the next turn.
++
++    A lightweight per-process registry also remembers the placeholder `first_index`
++    assigned to each `(image_key, mm_length, full_length, content_fingerprint)`. If
++    an image overflows or is evicted from the tensor cache and re-encoded later in
++    the same model session, it reuses its original placeholder token IDs so KV
++    prefix hashes and exact-token turn caches stay intact.
+     """
+ 
+     def __init__(self, capacity_mb: int = DEFAULT_CACHE_MB):
+         self._entries: OrderedDict[bytes, tuple[str, "MMEmbedding", int]] = OrderedDict()
++        self._stable_indices: OrderedDict[tuple[bytes, int, int, bytes], tuple[str, int]] = OrderedDict()
+         self.capacity_bytes = 0
+         self.size_bytes = 0
+         self.configure(capacity_mb)
+@@ -69,6 +103,31 @@ class ImageEmbeddingCache:
+         self._entries.move_to_end(key)
+         return entry[1]
+ 
++    def stabilize_index(self, key: bytes, url: str, embedding) -> None:
++        """Reuse an earlier in-process placeholder token ID range when an evicted/uncached image
++        with identical URL, length, and tensor fingerprint is re-encoded."""
++
++        mm_length = getattr(embedding, "mm_length", None)
++        full_length = getattr(embedding, "full_length", None)
++        first_index = getattr(embedding, "first_index", None)
++        if mm_length is None or full_length is None or first_index is None:
++            return
++
++        fp = _embedding_content_fingerprint(embedding)
++        reg_key = (key, int(mm_length), int(full_length), fp)
++        existing = self._stable_indices.get(reg_key)
++        if existing is not None and existing[0] == url:
++            self._stable_indices.move_to_end(reg_key)
++            saved_first = existing[1]
++            if saved_first != first_index and hasattr(embedding, "reassign_index"):
++                embedding.reassign_index(saved_first)
++            return
++
++        self._stable_indices[reg_key] = (url, int(first_index))
++        self._stable_indices.move_to_end(reg_key)
++        while len(self._stable_indices) > MAX_STABLE_INDEX_ENTRIES:
++            self._stable_indices.popitem(last=False)
++
+     def put(self, key: bytes, url: str, embedding, protected: Iterable[bytes] = ()) -> bool:
+         """
+         Store an embedding, evicting least recently used entries to make room.
+@@ -95,6 +154,7 @@ class ImageEmbeddingCache:
+ 
+     def clear(self):
+         self._entries.clear()
++        self._stable_indices.clear()
+         self.size_bytes = 0
+ 
+     def _remove(self, key: bytes):
+@@ -114,31 +174,41 @@ class ImageEmbeddingCache:
+ image_embedding_cache = ImageEmbeddingCache()
+ 
+ 
+-async def get_image_embedding_exl3(
+-    container: "ExllamaV3Container",
++def _should_micro_lend_vision(container: "ExllamaV3Container") -> tuple[bool, int]:
++    """Check whether GPU free VRAM is tight enough to temporarily lend MoE VRAM before vision."""
++
 +    min_free_mb = int(os.environ.get("EXL3_VISION_ELASTIC_MIN_FREE_MB", "900") or "0")
 +    lend_mb = int(os.environ.get("EXL3_VISION_ELASTIC_LEND_MB", "960") or "960")
 +    exl_model = getattr(container, "model", None)
-+    need_micro_lend = False
 +    if (
 +        min_free_mb > 0
 +        and lend_mb > 0
@@ -551,70 +641,262 @@ index c2cd150..50ee8bf 100644
 +            free_mb = free_b / (1024 * 1024)
 +            already_lent = any(getattr(m, "_lent_state", None) for m in exl_model)
 +            if free_mb < min_free_mb and not already_lent:
-+                need_micro_lend = True
++                return True, lend_mb
 +        except Exception:
-+            need_micro_lend = False
++            return False, lend_mb
++    return False, lend_mb
 +
++
++def _store_and_log_embedding(
++    key: bytes,
+     url: str,
+-    protected: Iterable[bytes] = (),
++    embedding,
++    protected: set[bytes],
+ ) -> tuple["MMEmbedding", bool]:
+-    """
+-    Fetch or compute the embedding for an image URL. Returns the embedding and
+-    whether it is held in the cache afterwards. `protected` lists the cache keys
+-    the calling request already depends on; those are never evicted to make room.
+-    """
+-
+-    key = image_key(url)
+-
+-    embedding = image_embedding_cache.get(key, url)
+-    if embedding is not None:
+-        return embedding, True
+-
+-    image = await get_image(url)
+-    embedding = container.vision_model.get_image_embeddings(
+-        tokenizer=container.tokenizer,
+-        image=image,
+-        text_alias=None,
+-    )
+-
++    image_embedding_cache.stabilize_index(key, url, embedding)
+     cached = image_embedding_cache.put(key, url, embedding, protected)
++    if cached:
++        protected.add(key)
+     size = embedding_nbytes(embedding)
+ 
+     xlogger.debug(
+@@ -160,5 +230,158 @@ async def get_image_embedding_exl3(
+     return embedding, cached
+ 
+ 
++async def get_image_embeddings_batch_exl3(
++    container: "ExllamaV3Container",
++    urls: list[str],
++    protected: Iterable[bytes] = (),
++) -> list[tuple["MMEmbedding", bool]]:
++    """
++    Fetch or compute embeddings for all image URLs in a request, sharing a single
++    load_lock acquisition, single elastic VRAM micro-lend, and single lazy vision
++    tower load/unload cycle across all uncached images in the batch.
++    """
++
++    if not urls:
++        return []
++
++    protected_set: set[bytes] = set(protected)
++    keys = [image_key(url) for url in urls]
++    resolved: dict[tuple[bytes, str], tuple["MMEmbedding", bool]] = {}
++    missing: list[tuple[bytes, str]] = []
++    seen_missing: set[tuple[bytes, str]] = set()
++
++    # First pass: resolve everything already cached and protect all of them before any put().
++    for key, url in zip(keys, urls):
++        cache_id = (key, url)
++        if cache_id in resolved:
++            continue
++        embedding = image_embedding_cache.get(key, url)
++        if embedding is not None:
++            protected_set.add(key)
++            resolved[cache_id] = (embedding, True)
++        elif cache_id not in seen_missing:
++            seen_missing.add(cache_id)
++            missing.append(cache_id)
++
++    if not missing:
++        return [resolved[(key, url)] for key, url in zip(keys, urls)]
++
++    # Fetch/decode raw images outside load_lock so slow I/O never stalls active inference.
++    fetched_images: list[tuple[bytes, str, object]] = []
++    for key, url in missing:
++        fetched_images.append((key, url, await get_image(url)))
++
++    need_micro_lend, lend_mb = _should_micro_lend_vision(container)
 +    lazy_vision = bool(getattr(container, "_vision_lazy", False))
 +    lazy_unload = (
 +        lazy_vision
 +        and os.environ.get("EXL3_VISION_LAZY_UNLOAD", "1").strip().lower()
 +        not in ("", "0", "false", "off")
-     )
++    )
 +    need_load_vision = lazy_vision and not getattr(container, "_vision_loaded", True)
 +
 +    if need_micro_lend or need_load_vision:
 +        t0 = time.perf_counter()
 +        await container.load_lock.acquire()
 +        lent_bytes = 0
++        exl_model = getattr(container, "model", None)
++        vision_loaded_here = False
 +        try:
-+            if need_micro_lend:
-+                await container.wait_for_jobs()
-+                lent_bytes = await asyncio.to_thread(
-+                    exl_model.lend_vram,
-+                    lend_mb * 1024 * 1024,
-+                    22,
-+                )
-+                gen = getattr(container, "generator", None)
-+                if gen is not None and hasattr(gen, "_sync_decode_boost_state"):
-+                    gen._sync_decode_boost_state()
-+                if lent_bytes > 0:
-+                    xlogger.info(
-+                        f"[elastic-vision] Temporarily lent {lent_bytes / (1024 * 1024):.1f} MiB "
-+                        f"MoE VRAM before vision encoding."
++            # Re-check cache after acquiring load_lock in case a concurrent request populated it.
++            still_missing: list[tuple[bytes, str, object]] = []
++            for key, url, image in fetched_images:
++                embedding = image_embedding_cache.get(key, url)
++                if embedding is not None:
++                    protected_set.add(key)
++                    resolved[(key, url)] = (embedding, True)
++                else:
++                    still_missing.append((key, url, image))
++
++            if still_missing:
++                do_lend, lend_mb = _should_micro_lend_vision(container)
++                if do_lend and exl_model is not None:
++                    await container.wait_for_jobs()
++                    lent_bytes = await asyncio.to_thread(
++                        exl_model.lend_vram,
++                        lend_mb * 1024 * 1024,
++                        22,
 +                    )
-+            if not getattr(container, "_vision_loaded", True):
-+                await asyncio.to_thread(container.ensure_vision_loaded_sync)
-+            embedding = await asyncio.to_thread(
-+                container.vision_model.get_image_embeddings,
-+                tokenizer=container.tokenizer,
-+                image=image,
-+                text_alias=None,
-+            )
++                    gen = getattr(container, "generator", None)
++                    if gen is not None and hasattr(gen, "_sync_decode_boost_state"):
++                        gen._sync_decode_boost_state()
++                    if lent_bytes > 0:
++                        xlogger.info(
++                            f"[elastic-vision] Temporarily lent {lent_bytes / (1024 * 1024):.1f} MiB "
++                            f"MoE VRAM before batch vision encoding ({len(still_missing)} image(s))."
++                        )
++                if not getattr(container, "_vision_loaded", True):
++                    await asyncio.to_thread(container.ensure_vision_loaded_sync)
++                    vision_loaded_here = True
++
++                for key, url, image in still_missing:
++                    embedding = await asyncio.to_thread(
++                        container.vision_model.get_image_embeddings,
++                        tokenizer=container.tokenizer,
++                        image=image,
++                        text_alias=None,
++                    )
++                    resolved[(key, url)] = _store_and_log_embedding(
++                        key, url, embedding, protected_set
++                    )
 +        finally:
 +            try:
-+                if lazy_unload:
++                if lazy_unload and (vision_loaded_here or getattr(container, "_vision_loaded", False)):
 +                    await asyncio.to_thread(container.unload_vision_lazy_sync)
-+                if lent_bytes > 0:
++                if lent_bytes > 0 and exl_model is not None:
 +                    torch.cuda.empty_cache()
 +                    restored = await asyncio.to_thread(exl_model.reclaim_vram)
-+                    xlogger.info(
-+                        f"[elastic-vision] Reclaimed {restored / (1024 * 1024):.1f} MiB "
-+                        f"MoE VRAM after vision encoding ({time.perf_counter() - t0:.2f}s total)."
-+                    )
++                    if restored > 0:
++                        xlogger.info(
++                            f"[elastic-vision] Reclaimed {restored / (1024 * 1024):.1f} MiB "
++                            f"MoE VRAM after vision encoding ({time.perf_counter() - t0:.2f}s total)."
++                        )
++                    else:
++                        xlogger.info(
++                            f"[elastic-vision] Vision encoding finished in {time.perf_counter() - t0:.2f}s "
++                            "(VRAM headroom was supplied by BOOST-03 yield; base slots unchanged)."
++                        )
 +            finally:
 +                container.load_lock.release()
 +                async with container.load_condition:
 +                    container.load_condition.notify_all()
 +    else:
-+        embedding = container.vision_model.get_image_embeddings(
-+            tokenizer=container.tokenizer,
-+            image=image,
-+            text_alias=None,
-+        )
++        for key, url, image in fetched_images:
++            embedding = image_embedding_cache.get(key, url)
++            if embedding is not None:
++                protected_set.add(key)
++                resolved[(key, url)] = (embedding, True)
++                continue
++            embedding = container.vision_model.get_image_embeddings(
++                tokenizer=container.tokenizer,
++                image=image,
++                text_alias=None,
++            )
++            resolved[(key, url)] = _store_and_log_embedding(
++                key, url, embedding, protected_set
++            )
++
++    return [resolved[(key, url)] for key, url in zip(keys, urls)]
++
++
++async def get_image_embedding_exl3(
++    container: "ExllamaV3Container",
++    url: str,
++    protected: Iterable[bytes] = (),
++) -> tuple["MMEmbedding", bool]:
++    """
++    Fetch or compute the embedding for an image URL. Returns the embedding and
++    whether it is held in the cache afterwards. `protected` lists the cache keys
++    the calling request already depends on; those are never evicted to make room.
++    """
++
++    results = await get_image_embeddings_batch_exl3(container, [url], protected=protected)
++    return results[0]
++
++
+ def clear_image_embedding_cache():
+     image_embedding_cache.clear()
+diff --git a/common/multimodal.py b/common/multimodal.py
+index 1554471..39bf92c 100644
+--- a/common/multimodal.py
++++ b/common/multimodal.py
+@@ -1,8 +1,13 @@
+-from typing import List, TYPE_CHECKING
++from typing import Dict, List, TYPE_CHECKING
  
-     cached = image_embedding_cache.put(key, url, embedding, protected)
-     size = embedding_nbytes(embedding)
+ from pydantic import BaseModel, Field
+ 
+-from backends.exllamav3.vision import get_image_embedding_exl3, image_embedding_cache, image_key
++from backends.exllamav3.vision import (
++    get_image_embedding_exl3,
++    get_image_embeddings_batch_exl3,
++    image_embedding_cache,
++    image_key,
++)
+ from common.logger import xlogger
+ 
+ if TYPE_CHECKING:
+@@ -14,16 +19,17 @@ class MultimodalEmbeddingWrapper(BaseModel):
+ 
+     content: list = Field(default_factory=list)
+     text_alias: List[str] = Field(default_factory=list)
++    url_aliases: Dict[str, str] = Field(default_factory=dict)
+ 
+     # Cache keys of the images this request has resolved so far. They are
+     # protected from eviction while the rest of the request is processed
+     cache_keys: List[bytes] = Field(default_factory=list)
+     uncached: int = 0
+ 
+-    async def add(self, container: "ExllamaV3Container", url: str):
+-        embedding, cached = await get_image_embedding_exl3(container, url, self.cache_keys)
++    def _record(self, url: str, embedding, cached: bool) -> str:
+         self.content.append(embedding)
+         self.text_alias.append(embedding.text_alias)
++        self.url_aliases[url] = embedding.text_alias
+ 
+         if cached:
+             self.cache_keys.append(image_key(url))
+@@ -37,3 +43,17 @@ class MultimodalEmbeddingWrapper(BaseModel):
+                     "request's other images, so it will be re-encoded on every turn. "
+                     "Increase memory.sysmem_multimodal_cache to cache the whole context."
+                 )
++        return embedding.text_alias
++
++    async def add(self, container: "ExllamaV3Container", url: str):
++        embedding, cached = await get_image_embedding_exl3(container, url, self.cache_keys)
++        return self._record(url, embedding, cached)
++
++    async def add_many(self, container: "ExllamaV3Container", urls: List[str]) -> List[str]:
++        if not urls:
++            return []
++        results = await get_image_embeddings_batch_exl3(container, urls, self.cache_keys)
++        return [
++            self._record(url, embedding, cached)
++            for url, (embedding, cached) in zip(urls, results)
++        ]
 diff --git a/common/status_display.py b/common/status_display.py
 index 734dbed..0a63dca 100644
 --- a/common/status_display.py
@@ -659,7 +941,7 @@ index 20ab175..490d3d2 100644
  
  | Config Option                  | Type (Default) | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 diff --git a/endpoints/OAI/utils/chat_completion.py b/endpoints/OAI/utils/chat_completion.py
-index 2d47e03..b7fda19 100644
+index 2d47e03..d543f6f 100644
 --- a/endpoints/OAI/utils/chat_completion.py
 +++ b/endpoints/OAI/utils/chat_completion.py
 @@ -29,6 +29,15 @@ from common.networking import (
@@ -678,7 +960,49 @@ index 2d47e03..b7fda19 100644
  from endpoints.OAI.types.chat_completion import (
      REASONING_FIELDS,
      ChatCompletionLogprobs,
-@@ -678,9 +687,16 @@ async def apply_chat_template(data: ChatCompletionRequest):
+@@ -383,6 +392,21 @@ async def format_messages_with_template(
+     # the image's embedding replaces after rendering
+     keep_parts = model.container.inkling
+ 
++    # Batch-resolve all images across the entire request up front so lazy vision
++    # tower loading/unloading and elastic VRAM lending happen at most once per
++    # request instead of once per image.
++    image_aliases: List[str] = []
++    if mm_embeddings:
++        image_urls: List[str] = []
++        for message in messages:
++            if isinstance(message.content, list):
++                for content in message.content:
++                    if content.type == "image_url":
++                        image_urls.append(content.image_url.url)
++        if image_urls:
++            image_aliases = await mm_embeddings.add_many(model.container, image_urls)
++    alias_idx = 0
++
+     # Convert all messages to a dictionary representation
+     message_dicts: List[dict] = []
+     for message in messages:
+@@ -392,7 +416,7 @@ async def format_messages_with_template(
+                 if content.type == "text":
+                     parts.append({"type": "text", "text": content.text or ""})
+                 elif content.type == "image_url" and mm_embeddings:
+-                    await mm_embeddings.add(model.container, content.image_url.url)
++                    alias_idx += 1
+                     parts.append({"type": "image_url"})
+ 
+             message_dict = message.model_dump(exclude_none=True)
+@@ -407,8 +431,8 @@ async def format_messages_with_template(
+                 if content.type == "text":
+                     concatenated_content += content.text
+                 elif content.type == "image_url" and mm_embeddings:
+-                    await mm_embeddings.add(model.container, content.image_url.url)
+-                    concatenated_content += mm_embeddings.text_alias[-1]
++                    concatenated_content += image_aliases[alias_idx]
++                    alias_idx += 1
+ 
+             # Convert the message content into a concatenated string
+             message.content = concatenated_content
+@@ -678,9 +702,16 @@ async def apply_chat_template(data: ChatCompletionRequest):
  
          continued_message_text = None
          original_final_message = None
@@ -695,7 +1019,7 @@ index 2d47e03..b7fda19 100644
  
          continues_reasoning = _continued_field(data) == "reasoning_content"
          prompt, mm_embeddings, template_vars = await format_messages_with_template(
-@@ -719,6 +735,9 @@ async def apply_chat_template(data: ChatCompletionRequest):
+@@ -719,6 +750,9 @@ async def apply_chat_template(data: ChatCompletionRequest):
          if bos_token and model.container.hf_model.add_bos_token() and prompt.startswith(bos_token):
              prompt = prompt.removeprefix(bos_token)
  
@@ -705,7 +1029,7 @@ index 2d47e03..b7fda19 100644
          return prompt, mm_embeddings
  
      except KeyError as exc:
-@@ -823,6 +842,8 @@ async def _chat_stream_collector(
+@@ -823,6 +857,8 @@ async def _chat_stream_collector(
      streaming_mode: bool = True,
      disconnect_handler: DisconnectHandler = None,
      label: Optional[str] = None,
@@ -714,7 +1038,7 @@ index 2d47e03..b7fda19 100644
  ):
      """
      Starts a request on the backend and collects generations while tracking phase, for a single
-@@ -926,8 +947,9 @@ async def _chat_stream_collector(
+@@ -926,8 +962,9 @@ async def _chat_stream_collector(
      # reasoning (the grammar allows it); the client gets the JSON alone
      strip_content_lead = bool(params.json_schema)
  
@@ -725,7 +1049,7 @@ index 2d47e03..b7fda19 100644
  
      try:
          new_generation = mc.stream_generate(
-@@ -939,6 +961,7 @@ async def _chat_stream_collector(
+@@ -939,6 +976,7 @@ async def _chat_stream_collector(
              reasoning_phase=phase_applied,
              channel_parser=channel_parser,
              label=label,
@@ -733,7 +1057,7 @@ index 2d47e03..b7fda19 100644
          )
          generation = {"index": task_idx}
          async for generation in new_generation:
-@@ -952,6 +975,9 @@ async def _chat_stream_collector(
+@@ -952,6 +990,9 @@ async def _chat_stream_collector(
  
              text = generation.get("text", "")
              finish_reason = generation.get("finish_reason")
@@ -743,7 +1067,7 @@ index 2d47e03..b7fda19 100644
  
              events = parser.feed(text) if text else []
              if finish_reason:
-@@ -1045,6 +1071,53 @@ async def _chat_stream_collector(
+@@ -1045,6 +1086,53 @@ async def _chat_stream_collector(
  
              # End
              if finish_reason:
@@ -797,7 +1121,7 @@ index 2d47e03..b7fda19 100644
                  break
  
          # In non-streaming mode, return everything as a single result
-@@ -1096,6 +1169,17 @@ async def stream_generate_chat_completion(
+@@ -1096,6 +1184,17 @@ async def stream_generate_chat_completion(
          # Determine if we're streaming content or reasoning_content to start with
          start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
  
@@ -815,7 +1139,7 @@ index 2d47e03..b7fda19 100644
          # For aggregating usage
          usage_stats_list = []
  
-@@ -1119,6 +1203,8 @@ async def stream_generate_chat_completion(
+@@ -1119,6 +1218,8 @@ async def stream_generate_chat_completion(
                      streaming_mode=True,
                      disconnect_handler=disconnect_handler,
                      label=_gen_label(request, "chat/completions", data.n, idx, True),
@@ -824,7 +1148,7 @@ index 2d47e03..b7fda19 100644
                  )
              )
              gen_tasks.append(gen_task)
-@@ -1222,6 +1308,17 @@ async def generate_chat_completion(
+@@ -1222,6 +1323,17 @@ async def generate_chat_completion(
          # Determine if we're generating content or reasoning_content to start with
          start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
  
@@ -842,7 +1166,7 @@ index 2d47e03..b7fda19 100644
          # Create a stream collector for each choice
          for idx in range(0, data.n):
              task_gen_params = data.model_copy(deep=True)
-@@ -1238,6 +1335,8 @@ async def generate_chat_completion(
+@@ -1238,6 +1350,8 @@ async def generate_chat_completion(
                      streaming_mode=False,
                      disconnect_handler=disconnect_handler,
                      label=_gen_label(request, "chat/completions", data.n, idx, False),
@@ -1187,10 +1511,10 @@ index 0000000..b7cdd3f
 +    return aligned_messages, target_len
 diff --git a/endpoints/OAI/utils/turn_token_cache.py b/endpoints/OAI/utils/turn_token_cache.py
 new file mode 100644
-index 0000000..7b8075e
+index 0000000..52ad6fc
 --- /dev/null
 +++ b/endpoints/OAI/utils/turn_token_cache.py
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,461 @@
 +"""Exact-token turn cache for multi-turn KV & recurrent prefix reuse.
 +
 +Records the exact generated token IDs (including thinking/reasoning tokens and
@@ -1531,6 +1855,40 @@ index 0000000..7b8075e
 +        except Exception:
 +            eos_str = ""
 +
++    url_aliases = (
++        dict(getattr(mm_embeddings, "url_aliases", None) or {})
++        if mm_embeddings is not None
++        else {}
++    )
++    replay_messages = data.messages
++    if url_aliases:
++        # Decouple turn-replay prefix rendering from chat_completion's in-place mutation of
++        # message.content: if any message still carries raw list parts, replace image_url items
++        # with the already-resolved aliases so prefix rendering never re-runs the vision tower.
++        rewritten = None
++        for idx_m, m in enumerate(data.messages):
++            if isinstance(getattr(m, "content", None), list):
++                parts_text = []
++                all_resolved = True
++                for item in m.content:
++                    itype = getattr(item, "type", None)
++                    if itype == "text":
++                        parts_text.append(getattr(item, "text", "") or "")
++                    elif itype == "image_url":
++                        img_obj = getattr(item, "image_url", None)
++                        url = getattr(img_obj, "url", None)
++                        alias = url_aliases.get(url) if url is not None else None
++                        if alias is None:
++                            all_resolved = False
++                            break
++                        parts_text.append(alias)
++                if all_resolved and hasattr(m, "model_copy"):
++                    if rewritten is None:
++                        rewritten = list(data.messages)
++                    rewritten[idx_m] = m.model_copy(update={"content": "".join(parts_text)})
++        if rewritten is not None:
++            replay_messages = rewritten
++
 +    base_tv = dict(data.template_vars or {})
 +    cur_ids: Optional[list[int]] = None
 +    last_end_str = ""
@@ -1541,7 +1899,7 @@ index 0000000..7b8075e
 +        for i in asst_indices:
 +            tv_gen = dict(base_tv)
 +            tv_gen["add_generation_prompt"] = True
-+            gen_prefix_str, _, tv_out = await format_messages_fn(data.messages[:i], tv_gen)
++            gen_prefix_str, _, tv_out = await format_messages_fn(replay_messages[:i], tv_gen)
 +            gen_prefix_str = _strip_bos_if_needed(gen_prefix_str, tv_out, mc)
 +
 +            if cur_ids is None:
@@ -1552,7 +1910,7 @@ index 0000000..7b8075e
 +                delta_str = gen_prefix_str[len(last_end_str) :]
 +                cur_ids.extend(_encode_fragment(mc, delta_str, add_bos=False, embeddings=mm_list))
 +
-+            msg = data.messages[i]
++            msg = replay_messages[i]
 +            entry = turn_token_cache.lookup(
 +                cur_ids,
 +                content=msg.content,
@@ -1563,7 +1921,7 @@ index 0000000..7b8075e
 +            tv_after = dict(base_tv)
 +            tv_after["add_generation_prompt"] = False
 +            after_i_str, _, tv_after_out = await format_messages_fn(
-+                data.messages[: i + 1], tv_after
++                replay_messages[: i + 1], tv_after
 +            )
 +            after_i_str = _strip_bos_if_needed(after_i_str, tv_after_out, mc)
 +
@@ -2656,3 +3014,340 @@ index 0000000..e17ac84
 +
 +    assert result == {"success": ["alpha"], "failure": []}
 +    assert not container.load_lock.locked()
+diff --git a/tests/test_vision_batch_and_stable_id.py b/tests/test_vision_batch_and_stable_id.py
+new file mode 100644
+index 0000000..1456c11
+--- /dev/null
++++ b/tests/test_vision_batch_and_stable_id.py
+@@ -0,0 +1,331 @@
++import asyncio
++import os
++import unittest
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, patch
++
++import torch
++from exllamav3.tokenizer.mm_embedding import MMEmbedding
++
++from backends.exllamav3 import vision as vision_mod
++from common.multimodal import MultimodalEmbeddingWrapper
++from endpoints.OAI.utils import chat_completion as cc_mod
++from endpoints.OAI.utils.turn_token_cache import ExactTokenTurnCache, resolve_exact_prompt_ids
++
++
++class _FakeModel:
++    def __init__(self, lend_bytes: int = 960 * 1024 * 1024):
++        self.lend_calls = 0
++        self.reclaim_calls = 0
++        self._lend_bytes = lend_bytes
++        self._modules = []
++
++    def __iter__(self):
++        return iter(self._modules)
++
++    def lend_vram(self, target_bytes: int, min_keep: int = 8) -> int:
++        self.lend_calls += 1
++        return self._lend_bytes
++
++    def reclaim_vram(self) -> int:
++        self.reclaim_calls += 1
++        return self._lend_bytes
++
++
++class _FakeVisionModel:
++    def __init__(self, fail_on_call: int | None = None, payload_by_tag: dict | None = None):
++        self.encode_calls = 0
++        self.fail_on_call = fail_on_call
++        self.payload_by_tag = payload_by_tag or {}
++
++    def get_image_embeddings(self, tokenizer=None, image=None, text_alias=None):
++        self.encode_calls += 1
++        if self.fail_on_call is not None and self.encode_calls == self.fail_on_call:
++            raise RuntimeError("simulated vision failure")
++        tag = str(image)
++        if tag in self.payload_by_tag:
++            emb_tensor = self.payload_by_tag[tag].clone()
++        else:
++            # Deterministic tensor per image tag (~1 MiB for 256 x 2048 fp16)
++            seed = sum(ord(c) * (idx + 1) for idx, c in enumerate(tag)) % 97 + 1
++            emb_tensor = torch.full((256, 2048), float(seed), dtype=torch.float16)
++        tok_str = torch.tensor([[10] + [-1] * emb_tensor.shape[0] + [11]], dtype=torch.long)
++        return MMEmbedding(embeddings=emb_tensor, token_string=tok_str, text_alias=text_alias)
++
++
++class _FakeContainer:
++    def __init__(self, lazy: bool = True, fail_on_call: int | None = None, payload_by_tag: dict | None = None):
++        self.use_vision = True
++        self.inkling = False
++        self._vision_lazy = lazy
++        self._vision_loaded = not lazy
++        self._manual_vram_lent = False
++        self.load_lock = asyncio.Lock()
++        self.load_condition = asyncio.Condition()
++        self.model = _FakeModel()
++        self.generator = SimpleNamespace(_sync_decode_boost_state=lambda: False)
++        self.tokenizer = SimpleNamespace()
++        self.vision_model = _FakeVisionModel(fail_on_call=fail_on_call, payload_by_tag=payload_by_tag)
++        self.load_calls = 0
++        self.unload_calls = 0
++        self.wait_calls = 0
++
++    async def wait_for_jobs(self):
++        self.wait_calls += 1
++
++    def ensure_vision_loaded_sync(self):
++        self.load_calls += 1
++        self._vision_loaded = True
++
++    def unload_vision_lazy_sync(self):
++        self.unload_calls += 1
++        self._vision_loaded = False
++
++
++class VisionBatchAndStableIdTests(unittest.TestCase):
++    def setUp(self):
++        vision_mod.clear_image_embedding_cache()
++        vision_mod.image_embedding_cache.configure(64)
++
++    def tearDown(self):
++        vision_mod.clear_image_embedding_cache()
++        vision_mod.image_embedding_cache.configure(vision_mod.DEFAULT_CACHE_MB)
++
++    def test_batch_shares_single_lazy_load_and_micro_lend(self):
++        container = _FakeContainer(lazy=True)
++        lock_held_during_fetch = []
++
++        async def fake_get_image(url: str):
++            lock_held_during_fetch.append(container.load_lock.locked())
++            return f"img:{url}"
++
++        with patch.object(vision_mod, "get_image", side_effect=fake_get_image), \
++             patch.object(vision_mod.torch.cuda, "is_available", return_value=True), \
++             patch.object(vision_mod.torch.cuda, "mem_get_info", return_value=(400 * 1024 * 1024, 12 * 1024**3)), \
++             patch.object(vision_mod.torch.cuda, "empty_cache"):
++            # Pre-seed 1 cached image first
++            emb_cached, is_cached = asyncio.run(
++                vision_mod.get_image_embedding_exl3(container, "url://cached-0")
++            )
++            self.assertTrue(is_cached)
++            self.assertEqual(container.load_calls, 1)
++            self.assertEqual(container.unload_calls, 1)
++
++            # Reset counters for multi-image request: 1 cached + 4 new + 1 duplicate new
++            container.load_calls = 0
++            container.unload_calls = 0
++            container.model.lend_calls = 0
++            container.model.reclaim_calls = 0
++            container.vision_model.encode_calls = 0
++            lock_held_during_fetch.clear()
++
++            urls = [
++                "url://cached-0",
++                "url://new-1",
++                "url://new-2",
++                "url://new-3",
++                "url://new-4",
++                "url://new-2",  # duplicate inside same request
++            ]
++            wrapper = MultimodalEmbeddingWrapper()
++            aliases = asyncio.run(wrapper.add_many(container, urls))
++
++        self.assertEqual(len(aliases), 6)
++        self.assertEqual(aliases[0], emb_cached.text_alias)
++        self.assertEqual(aliases[2], aliases[5])
++        self.assertEqual(container.load_calls, 1, "Vision tower should load once per request batch")
++        self.assertEqual(container.unload_calls, 1, "Vision tower should unload once per request batch")
++        self.assertEqual(container.model.lend_calls, 1, "Elastic VRAM lend should run once per batch")
++        self.assertEqual(container.model.reclaim_calls, 1, "Elastic VRAM reclaim should run once per batch")
++        self.assertEqual(container.vision_model.encode_calls, 4, "Cached & duplicate URLs must not re-encode")
++        self.assertTrue(all(not locked for locked in lock_held_during_fetch), "Image fetch must run outside load_lock")
++        self.assertFalse(container.load_lock.locked())
++        self.assertFalse(container._vision_loaded)
++
++    def test_batch_exception_still_unloads_reclaims_and_unlocks(self):
++        container = _FakeContainer(lazy=True, fail_on_call=2)
++
++        async def fake_get_image(url: str):
++            return f"img:{url}"
++
++        with patch.object(vision_mod, "get_image", side_effect=fake_get_image), \
++             patch.object(vision_mod.torch.cuda, "is_available", return_value=True), \
++             patch.object(vision_mod.torch.cuda, "mem_get_info", return_value=(400 * 1024 * 1024, 12 * 1024**3)), \
++             patch.object(vision_mod.torch.cuda, "empty_cache"):
++            with self.assertRaises(RuntimeError):
++                asyncio.run(
++                    vision_mod.get_image_embeddings_batch_exl3(
++                        container, ["url://a", "url://b", "url://c"]
++                    )
++                )
++
++        self.assertEqual(container.load_calls, 1)
++        self.assertEqual(container.unload_calls, 1)
++        self.assertEqual(container.model.lend_calls, 1)
++        self.assertEqual(container.model.reclaim_calls, 1)
++        self.assertFalse(container.load_lock.locked())
++        self.assertFalse(container._vision_loaded)
++
++    def test_stable_index_reused_when_cache_overflows_and_cleared_on_reset(self):
++        # Each fake embedding is 256*2048*2 = 1 MiB. Configure 1 MiB so only 1 image fits.
++        vision_mod.image_embedding_cache.configure(1)
++        container = _FakeContainer(lazy=False)
++
++        async def fake_get_image(url: str):
++            return f"img:{url}"
++
++        with patch.object(vision_mod, "get_image", side_effect=fake_get_image), \
++             patch.object(vision_mod.torch.cuda, "is_available", return_value=False):
++            # Turn 1: img-1 fits (cached=True), img-2 overflows (cached=False)
++            res1 = asyncio.run(
++                vision_mod.get_image_embeddings_batch_exl3(container, ["url://img-1", "url://img-2"])
++            )
++            emb1_t1, c1_t1 = res1[0]
++            emb2_t1, c2_t1 = res1[1]
++            self.assertTrue(c1_t1)
++            self.assertFalse(c2_t1)
++
++            # Turn 2: img-2 must re-encode, but MUST reuse identical first_index/text_alias/token_list
++            res2 = asyncio.run(
++                vision_mod.get_image_embeddings_batch_exl3(container, ["url://img-1", "url://img-2"])
++            )
++            emb1_t2, c1_t2 = res2[0]
++            emb2_t2, c2_t2 = res2[1]
++            self.assertTrue(c1_t2)
++            self.assertFalse(c2_t2)
++            self.assertIs(emb1_t2, emb1_t1)
++            self.assertIsNot(emb2_t2, emb2_t1)
++            self.assertEqual(emb2_t2.first_index, emb2_t1.first_index)
++            self.assertEqual(emb2_t2.last_index, emb2_t1.last_index)
++            self.assertEqual(emb2_t2.text_alias, emb2_t1.text_alias)
++            self.assertEqual(emb2_t2.token_list, emb2_t1.token_list)
++
++            # If remote URL content changes, must NOT reuse old placeholder range
++            changed_tensor = torch.full((256, 2048), 999.0, dtype=torch.float16)
++            container.vision_model.payload_by_tag["img:url://img-2"] = changed_tensor
++            res3 = asyncio.run(
++                vision_mod.get_image_embeddings_batch_exl3(container, ["url://img-1", "url://img-2"])
++            )
++            emb2_t3, _ = res3[1]
++            self.assertNotEqual(emb2_t3.first_index, emb2_t1.first_index)
++
++            # Clearing image cache (model unload) must also clear stable index registry
++            container.vision_model.payload_by_tag.clear()
++            vision_mod.clear_image_embedding_cache()
++            res4 = asyncio.run(
++                vision_mod.get_image_embeddings_batch_exl3(container, ["url://img-1", "url://img-2"])
++            )
++            self.assertNotEqual(res4[1][0].first_index, emb2_t1.first_index)
++
++    def test_format_messages_with_template_batches_all_images_and_turn_replay_does_not_reencode(self):
++        container = _FakeContainer(lazy=True)
++        container.get_special_tokens = lambda: {}
++
++        async def fake_render(tv):
++            chunks = []
++            for m in tv["messages"]:
++                c = m.get("content", "")
++                if isinstance(c, list):
++                    c = "".join(p.get("text", "<|content_image|>") for p in c)
++                chunks.append(f"{m['role']}:{c}")
++            if tv.get("add_generation_prompt"):
++                chunks.append("assistant:")
++            return "\n".join(chunks)
++
++        container.prompt_template = SimpleNamespace(render=fake_render)
++
++        class _ImgUrl:
++            def __init__(self, url: str):
++                self.url = url
++
++        class _Part:
++            def __init__(self, type_: str, text: str = "", url: str = ""):
++                self.type = type_
++                self.text = text
++                self.image_url = _ImgUrl(url) if url else None
++
++        class _Msg:
++            def __init__(self, role: str, content):
++                self.role = role
++                self.content = content
++                self.reasoning_content = None
++                self.tool_calls = None
++
++            def model_dump(self, exclude_none=True):
++                return {"role": self.role, "content": self.content}
++
++            def model_copy(self, update=None):
++                m = _Msg(self.role, self.content)
++                if update and "content" in update:
++                    m.content = update["content"]
++                return m
++
++        msgs = [
++            _Msg("user", [_Part("text", "p1 "), _Part("image_url", url="url://m1"), _Part("image_url", url="url://m2")]),
++            _Msg("assistant", "ok"),
++            _Msg("user", [_Part("text", "p2 "), _Part("image_url", url="url://m3"), _Part("image_url", url="url://m4")]),
++        ]
++
++        async def fake_get_image(url: str):
++            return f"img:{url}"
++
++        with patch.object(vision_mod, "get_image", side_effect=fake_get_image), \
++             patch.object(vision_mod.torch.cuda, "is_available", return_value=False), \
++             patch.object(cc_mod.model, "container", container):
++            prompt, mm_emb, _ = asyncio.run(
++                cc_mod.format_messages_with_template(msgs, {"add_generation_prompt": True})
++            )
++
++        self.assertEqual(container.load_calls, 1)
++        self.assertEqual(container.unload_calls, 1)
++        self.assertEqual(container.vision_model.encode_calls, 4)
++        self.assertEqual(len(mm_emb.content), 4)
++        self.assertEqual(len(mm_emb.url_aliases), 4)
++        for alias in mm_emb.text_alias:
++            self.assertIn(alias, prompt)
++
++        # Now verify resolve_exact_prompt_ids does NOT invoke vision even if messages still hold list parts
++        unmutated_msgs = [
++            _Msg("user", [_Part("text", "p1 "), _Part("image_url", url="url://m1"), _Part("image_url", url="url://m2")]),
++            _Msg("assistant", "ok"),
++            _Msg("user", [_Part("text", "p2 "), _Part("image_url", url="url://m3"), _Part("image_url", url="url://m4")]),
++        ]
++        saw_list_in_replay = []
++
++        async def spy_format(sub_msgs, tv):
++            for sm in sub_msgs:
++                if isinstance(sm.content, list):
++                    saw_list_in_replay.append(sm.content)
++            rendered = await fake_render({"messages": [m.model_dump() for m in sub_msgs], **tv})
++            return rendered, None, tv
++
++        fake_mc = SimpleNamespace(
++            inkling=False,
++            hf_model=SimpleNamespace(add_bos_token=lambda: False),
++            bos_token_id=None,
++            tokenizer=SimpleNamespace(eos_token_id=None),
++            encode_prompt=lambda text, **kw: torch.tensor([[ord(c) for c in text]], dtype=torch.long),
++        )
++        fake_data = SimpleNamespace(
++            messages=unmutated_msgs,
++            continue_final_message=False,
++            add_generation_prompt=True,
++            add_bos_token=False,
++            template_vars={},
++        )
++        # Seed local turn cache with exact prefix of assistant turn
++        local_cache = ExactTokenTurnCache()
++        prefix_str = f"user:p1 {mm_emb.url_aliases['url://m1']}{mm_emb.url_aliases['url://m2']}\nassistant:"
++        prefix_ids = [ord(c) for c in prefix_str]
++        local_cache.record(prefix_ids, [ord("o"), ord("k")], "ok", None, None)
++
++        with patch("endpoints.OAI.utils.turn_token_cache.turn_token_cache", local_cache):
++            out = asyncio.run(
++                resolve_exact_prompt_ids(fake_data, prompt, mm_emb, fake_mc, spy_format)
++            )
++        self.assertIsNotNone(out)
++        self.assertEqual(saw_list_in_replay, [], "Turn replay must replace resolved list image parts before formatting")
++
++
++if __name__ == "__main__":
++    unittest.main()
