@@ -211,7 +211,7 @@ function Start-ManagedProxy {
 
     try {
         $proc = Start-Process -FilePath $script:SwapExe `
-            -ArgumentList @("-config", $script:ConfigPath, "-listen", $script:ListenAddr) `
+            -ArgumentList @("-config", $script:ConfigPath, "-listen", $script:ListenAddr, "-watch-config") `
             -WorkingDirectory $script:BaseDir `
             -WindowStyle Hidden `
             -RedirectStandardOutput $script:LogOut `

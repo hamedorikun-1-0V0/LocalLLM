@@ -21316,7 +21316,7 @@ index c7addf3d..b6c6ac05 100644
 +        )
 +
 diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
-index 736f7a51..7aa60ab1 100644
+index 736f7a51..31f3c543 100644
 --- a/exllamav3/generator/generator.py
 +++ b/exllamav3/generator/generator.py
 @@ -16,7 +16,7 @@ from ..util.memory import malloc_trim
@@ -21664,7 +21664,7 @@ index 736f7a51..7aa60ab1 100644
              "hit_rate": alloc_cached / alloc_prompt if alloc_prompt else None,
              "tier_hit_rate": alloc_tier / alloc_prompt if alloc_prompt else None,
              "disk_hit_rate": alloc_disk / alloc_prompt if alloc_prompt else None,
-@@ -640,16 +887,574 @@ class Generator:
+@@ -640,16 +887,576 @@ class Generator:
          return stats
  
  
@@ -21908,6 +21908,7 @@ index 736f7a51..7aa60ab1 100644
 +            if reason == "init" and not os.environ.get("EXL3_MOE_DECODE_BOOST_BUDGET_MB"):
 +                base_nvml = float(os.environ.get("EXL3_MOE_DECODE_BOOST_NVML_FLOOR_MB", "480"))
 +                base_cuda = float(os.environ.get("EXL3_MOE_DECODE_BOOST_CUDA_FLOOR_MB", "160"))
++                base_local = float(os.environ.get("EXL3_MOE_DECODE_BOOST_LOCAL_FLOOR_MB", "256"))
 +                try:
 +                    init_nvml_margin = float(os.environ.get("EXL3_MOE_DECODE_BOOST_INIT_MARGIN_MB", "144"))
 +                except ValueError:
@@ -21915,6 +21916,7 @@ index 736f7a51..7aa60ab1 100644
 +                slots, nbytes = model.activate_decode_boost_slots(
 +                    nvml_min_free_mb = base_nvml + max(0.0, init_nvml_margin),
 +                    cuda_min_free_mb = base_cuda + 80.0,
++                    local_min_headroom_mb = (base_local + max(0.0, init_nvml_margin)) if base_local > 0 else 0.0,
 +                )
 +            else:
 +                slots, nbytes = model.activate_decode_boost_slots()
@@ -22240,7 +22242,7 @@ index 736f7a51..7aa60ab1 100644
          if num_jobs and not self.num_remaining_jobs():
              self.on_queue_drained()
  
-@@ -704,6 +1509,7 @@ class Generator:
+@@ -704,6 +1511,7 @@ class Generator:
          block tables still depend on the current physical page ordering.
          """
  
@@ -22248,7 +22250,7 @@ index 736f7a51..7aa60ab1 100644
          num_jobs = self.num_remaining_jobs()
  
          if job in self.pending_jobs:
-@@ -715,6 +1521,10 @@ class Generator:
+@@ -715,6 +1523,10 @@ class Generator:
              finally:
                  job.deallocate_pages()
                  self.active_jobs.remove(job)
@@ -22259,7 +22261,7 @@ index 736f7a51..7aa60ab1 100644
          if num_jobs and not self.num_remaining_jobs():
              self.on_queue_drained()
  
-@@ -799,6 +1609,8 @@ class Generator:
+@@ -799,6 +1611,8 @@ class Generator:
              )
          assert self.draft_cache is None or self.draft_cache.initialized, \
              "Draft cache tensors were never allocated. Construct the draft Cache BEFORE calling draft_model.load()"
@@ -22268,7 +22270,7 @@ index 736f7a51..7aa60ab1 100644
  
          results = []
          self.iterate_start_jobs(results)
-@@ -827,13 +1639,282 @@ class Generator:
+@@ -827,13 +1641,282 @@ class Generator:
                  deferred = [job for job in prefilling if job is not selected]
          else:
              self.prefill_cooldown_left = 0
@@ -22557,7 +22559,7 @@ index 736f7a51..7aa60ab1 100644
  
          # Recurrent checkpoints
          if self.recurrent_cache is not None:
-@@ -848,10 +1929,46 @@ class Generator:
+@@ -848,10 +1931,46 @@ class Generator:
          # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
          draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
          round_start = None
@@ -22605,7 +22607,7 @@ index 736f7a51..7aa60ab1 100644
              if self.dflash_draft:
                  draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
              elif self.mtp_draft:
-@@ -869,7 +1986,7 @@ class Generator:
+@@ -869,7 +1988,7 @@ class Generator:
          # Regular generation
          else:
              draft_tokens = None
@@ -22614,7 +22616,7 @@ index 736f7a51..7aa60ab1 100644
                  # Keep the CPU MoE workers polling between plain decode steps: the gap between steps
                  # (sampling, host bookkeeping) outlasts their spin budget, and a napping worker wakes
                  # late for the first CPU layer of every step. Cleared below once no job is active
-@@ -877,12 +1994,22 @@ class Generator:
+@@ -877,12 +1996,22 @@ class Generator:
                  self._decode_hot = True
  
          # Long suffix-match draft over the regular one, when a job is repeating its context
@@ -22638,7 +22640,7 @@ index 736f7a51..7aa60ab1 100644
          if not self.active_jobs and self.draft_model and self.mtp_draft:
              # No draft follows the last verify: let the workers nap
              set_moe_cpu_hot(self.model.config, text = False, draft = False)
-@@ -918,11 +2045,18 @@ class Generator:
+@@ -918,11 +2047,18 @@ class Generator:
          RAM, in the tensor-parallel ranks too), the CPU page cache tier (cpu_cache_size of pinned memory),
          the pinned staging and draft buffers, and the filter thread pool.
          """
@@ -22657,7 +22659,7 @@ index 736f7a51..7aa60ab1 100644
              if self.recurrent_cache is not None:
                  self.recurrent_cache.pipeline = None
              self.pipeline = None
-@@ -1119,8 +2253,13 @@ class Generator:
+@@ -1119,8 +2255,13 @@ class Generator:
          glibc is retaining from stash/offload churn (issue #277) — sub-threshold residue would otherwise sit
          in the arenas for the whole idle period.
          """
@@ -22671,7 +22673,7 @@ index 736f7a51..7aa60ab1 100644
          if self.disk_page_cache is not None and self.disk_cache_flush_on_idle and \
                  not self.disk_page_cache.write_disabled:
              # Before pruning: a checkpoint stranded in VRAM/RAM terms may be anchored by pages on disk. One
-@@ -1148,6 +2287,13 @@ class Generator:
+@@ -1148,6 +2289,13 @@ class Generator:
  
  
      def recurrent_checkpoint(self):
@@ -22685,7 +22687,7 @@ index 736f7a51..7aa60ab1 100644
          for job in self.active_jobs:
              job.maybe_stash_recurrent(self.recurrent_cache)
              job.update_rolling_checkpoint()
-@@ -1444,14 +2590,286 @@ class Generator:
+@@ -1444,14 +2592,286 @@ class Generator:
          return self.draft_ids_pinned[:, :window]
  
  
@@ -22972,7 +22974,7 @@ index 736f7a51..7aa60ab1 100644
          for job in self.active_jobs:
              if not job.is_prefill_done(): continue
              max_seq_len = max(
-@@ -1460,9 +2878,105 @@ class Generator:
+@@ -1460,9 +2880,105 @@ class Generator:
                  job.get_max_seq_len() + self.draft_model.config.block_size + 1
              )
              batch_size += 1
@@ -23078,7 +23080,7 @@ index 736f7a51..7aa60ab1 100644
          # The diffusion drafter always runs at its fixed block size; the row ceiling and the dynamic
          # window only truncate the verified part of the drafted block
  
-@@ -1483,15 +2997,23 @@ class Generator:
+@@ -1483,15 +2999,23 @@ class Generator:
                  cache_seqlens[batch] = seq.kv_position
                  batch += 1
  
@@ -23103,7 +23105,7 @@ index 736f7a51..7aa60ab1 100644
          batch_ids = self.draft_input_ids_pinned[:batch_size, :]
          batch_ids.copy_(torch.cat(input_ids_list, dim = 0))
  
-@@ -1503,17 +3025,78 @@ class Generator:
+@@ -1503,17 +3027,78 @@ class Generator:
              "block_table": block_index,
              "cache": self.draft_cache,
              "cache_seqlens": cache_seqlens,
@@ -23189,7 +23191,7 @@ index 736f7a51..7aa60ab1 100644
  
          # Draft models with a confidence head cap the usable draft length per round;
          # 0 means no draft position cleared the threshold, so skip drafting entirely
-@@ -1523,8 +3106,9 @@ class Generator:
+@@ -1523,8 +3108,9 @@ class Generator:
                  return None
              window = min(window, conf_len)
  
@@ -23201,7 +23203,7 @@ index 736f7a51..7aa60ab1 100644
  
          # Confidence-calibrated truncation: cut the batch window at the first position whose
          # drafter confidence falls below the calibrated threshold, taking the longest cut across
-@@ -1532,19 +3116,67 @@ class Generator:
+@@ -1532,19 +3118,67 @@ class Generator:
          # its scores are kept so iterate_gen can label the verified positions afterwards
          draft_conf = params.get("draft_conf")
          if self.draft_calibrator is not None and draft_conf is not None:
@@ -23277,7 +23279,7 @@ index 736f7a51..7aa60ab1 100644
          self.draft_ids_pinned[:batch_size, :window].copy_(new_ids[:batch_size, :window])
          return self.draft_ids_pinned[:, :window]
  
-@@ -1628,6 +3260,29 @@ class Generator:
+@@ -1628,6 +3262,29 @@ class Generator:
                           self.draft_max_rows, rows, limited)
          return limited
  
@@ -23307,7 +23309,7 @@ index 736f7a51..7aa60ab1 100644
      def iterate_hybrid_gen(self, draft_tokens: torch.Tensor | None, H: int):
          """
          Replace the round's draft with hybrid_draft_tokens tokens of suffix-match continuation when some job's
-@@ -1644,16 +3299,36 @@ class Generator:
+@@ -1644,16 +3301,36 @@ class Generator:
              return draft_tokens
          rows = []
          fire = False
@@ -23349,7 +23351,7 @@ index 736f7a51..7aa60ab1 100644
          if not fire:
              return draft_tokens
  
-@@ -1673,6 +3348,8 @@ class Generator:
+@@ -1673,6 +3350,8 @@ class Generator:
              out[i, fill.shape[-1] :] = fill[-1]
          # The regular drafter's confidence record no longer describes the verified window
          self._draft_conf_round = None
@@ -23358,7 +23360,7 @@ index 736f7a51..7aa60ab1 100644
          self.hybrid_rounds += 1
          return out
  
-@@ -1907,7 +3584,12 @@ class Generator:
+@@ -1907,7 +3586,12 @@ class Generator:
          if self.prev_ids:
              params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
          if self.draft_model:
@@ -23372,7 +23374,7 @@ index 736f7a51..7aa60ab1 100644
          batch_logits = self.model.forward(
              input_ids = batch_ids,
              params = params,
-@@ -1969,6 +3651,11 @@ class Generator:
+@@ -1969,6 +3653,11 @@ class Generator:
                      r -= rp
              return num_rejected
  
@@ -23384,7 +23386,7 @@ index 736f7a51..7aa60ab1 100644
          # Without a draft, each job samples exactly one independent token, so all sampler chains
          # are launched first and the results collected in a second pass: the first collect
          # absorbs the whole GPU tail and the remaining reads are cheap, instead of one full
-@@ -2054,6 +3741,26 @@ class Generator:
+@@ -2054,6 +3743,26 @@ class Generator:
                  if not batchable:
                      continue
                  job_logits = batch_logits[a:b, :, :]
@@ -23411,7 +23413,7 @@ index 736f7a51..7aa60ab1 100644
                  rng_state = job.rng.getstate()
                  staged = []
                  for i in range(W):
-@@ -2066,6 +3773,24 @@ class Generator:
+@@ -2066,6 +3775,24 @@ class Generator:
                  staged_jobs[id(job)] = (staged, rng_state)
              # Also with nothing staged: the serial walk below waits for this pass anyway
              self._sync_verify_pass(batch_logits.device)
@@ -23436,7 +23438,7 @@ index 736f7a51..7aa60ab1 100644
              for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                  if a == b: continue
                  job_logits = batch_logits[a:b, :, :]
-@@ -2173,7 +3898,7 @@ class Generator:
+@@ -2173,7 +3900,7 @@ class Generator:
                              job.prepare_logit_mask()
                              job.prepare_sampling_past_ids()
  
@@ -23445,7 +23447,7 @@ index 736f7a51..7aa60ab1 100644
                      # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
                      # W. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
                      # continues exactly as it would have on the serial loop
-@@ -2201,8 +3926,57 @@ class Generator:
+@@ -2201,8 +3928,57 @@ class Generator:
                  accepted_lengths.append(accepted_length)
                  j += 1
  
@@ -23503,7 +23505,7 @@ index 736f7a51..7aa60ab1 100644
  
          # Update the draft-confidence calibration with this round's verification outcomes (any
          # draft-model mode)
-@@ -2211,6 +3985,8 @@ class Generator:
+@@ -2211,6 +3987,8 @@ class Generator:
              self._draft_conf_round = None
              cal = self.draft_calibrator
              row = 0
@@ -23512,7 +23514,7 @@ index 736f7a51..7aa60ab1 100644
              for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                  if a_idx == b_idx: continue
                  accepted_length = accepted_lengths[row]
-@@ -2219,6 +3995,8 @@ class Generator:
+@@ -2219,6 +3997,8 @@ class Generator:
                  row += 1
                  if id(job) in rewound_jobs:
                      continue
@@ -23521,7 +23523,7 @@ index 736f7a51..7aa60ab1 100644
                  a = accepted_length - 1
                  for i in range(a):
                      cal.add_label(conf[i].item(), True)
-@@ -2227,12 +4005,14 @@ class Generator:
+@@ -2227,12 +4007,14 @@ class Generator:
                      n = len(seq.sequence_ids)
                      tail = seq.sequence_ids.torch_slice(n - 1, n).item()
                      cal.add_label(conf[a].item(), ids_full[a].item() == tail)
@@ -23537,7 +23539,7 @@ index 736f7a51..7aa60ab1 100644
              accepted_idx = 0
              for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                  if a_idx == b_idx:
-@@ -2246,11 +4026,13 @@ class Generator:
+@@ -2246,11 +4028,13 @@ class Generator:
  
          # Accept new target_hidden if DFlash. DFlash draft models can update their cache from target-model hidden
          # states for the tokens accepted above, keeping draft and target cache layouts aligned.
@@ -23552,7 +23554,7 @@ index 736f7a51..7aa60ab1 100644
              lengths = accepted_lengths
              if self.draft_recurrent:
                  # A row whose pair a checkpoint rewind replaced gets its window from the replay
-@@ -2266,6 +4048,69 @@ class Generator:
+@@ -2266,6 +4050,69 @@ class Generator:
                  params = update_params,
              )
  
@@ -23622,7 +23624,7 @@ index 736f7a51..7aa60ab1 100644
          # Accept new target_hidden if MTP. MTP draft models can update their cache from target-model hidden
          # states for the tokens accepted above, keeping draft and target cache layouts aligned.
          if self.mtp_draft:
-@@ -2313,6 +4158,8 @@ class Generator:
+@@ -2313,6 +4160,8 @@ class Generator:
          for job in completed_jobs + requeuing_jobs:
              if job in requeuing_jobs and self.recurrent_cache is not None:
                  job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
@@ -23631,7 +23633,7 @@ index 736f7a51..7aa60ab1 100644
              job.commit_recurrent_checkpoint()
              job.deallocate_pages()
              self.active_jobs.remove(job)
-@@ -2357,6 +4204,10 @@ class Generator:
+@@ -2357,6 +4206,10 @@ class Generator:
              )
          if job in self.active_jobs:
              self.active_jobs.remove(job)
@@ -25573,7 +25575,7 @@ index 1b343ddc..b6690f9e 100644
 +            self._sync_graphs()
          self.target_modules = {}
 diff --git a/exllamav3/model/model.py b/exllamav3/model/model.py
-index 352a1e36..5fcf0440 100644
+index 352a1e36..4e9c8e6b 100644
 --- a/exllamav3/model/model.py
 +++ b/exllamav3/model/model.py
 @@ -2,6 +2,7 @@ from __future__ import annotations
@@ -25786,7 +25788,7 @@ index 352a1e36..5fcf0440 100644
          # The loader's open slab blocks must not outlive the tensors sliced from them
          self.config.stc.release_arena()
          self.active_devices = []
-@@ -503,6 +557,406 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -503,6 +557,425 @@ class Model(Model_TPMixin, Model_LSMixin):
              if cache is not None:
                  cache.initialized = False
  
@@ -25847,6 +25849,7 @@ index 352a1e36..5fcf0440 100644
 +        nvml_min_free_mb: float | None = None,
 +        cuda_min_free_mb: float | None = None,
 +        budget_mb: float | None = None,
++        local_min_headroom_mb: float | None = None,
 +    ) -> tuple[int, int]:
 +        """
 +        BOOST-03 (Elastic Decode Boost Slots): dynamically allocate WDDM-aligned raw CUDA slabs
@@ -25878,6 +25881,11 @@ index 352a1e36..5fcf0440 100644
 +                cuda_min_free_mb = float(os.environ.get("EXL3_MOE_DECODE_BOOST_CUDA_FLOOR_MB", "160"))
 +            except ValueError:
 +                cuda_min_free_mb = 160.0
++        if local_min_headroom_mb is None:
++            try:
++                local_min_headroom_mb = float(os.environ.get("EXL3_MOE_DECODE_BOOST_LOCAL_FLOOR_MB", "256"))
++            except ValueError:
++                local_min_headroom_mb = 256.0
 +        if budget_mb is None:
 +            env_b = os.environ.get("EXL3_MOE_DECODE_BOOST_BUDGET_MB", "").strip()
 +            if env_b:
@@ -25914,6 +25922,19 @@ index 352a1e36..5fcf0440 100644
 +                    budget_b = max(0, min(cuda_budget_b, nvml_budget_b))
 +                else:
 +                    budget_b = max(0, cuda_budget_b)
++                if os.name == "nt" and local_min_headroom_mb > 0 and budget_b > 0:
++                    try:
++                        from ..util.wddm_vram_guard import query_wddm_vram
++                        snap = query_wddm_vram(dev_idx)
++                        if snap.ok_dxgi:
++                            dxgi_budget_b = (
++                                (snap.local_budget - snap.local_usage)
++                                + pool_idle_b
++                                - int(local_min_headroom_mb * 1048576.0)
++                            )
++                            budget_b = max(0, min(budget_b, dxgi_budget_b))
++                    except Exception:
++                        pass
 +
 +            if budget_b <= 0:
 +                continue
@@ -26193,7 +26214,7 @@ index 352a1e36..5fcf0440 100644
  
      def load_gen(
          self,
-@@ -525,6 +979,7 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -525,6 +998,7 @@ class Model(Model_TPMixin, Model_LSMixin):
          autosplit_no_forward: bool = False,
          draft_model: Model | None = None,
          attn_device: torch.device | str | int | None = None,
@@ -26201,7 +26222,7 @@ index 352a1e36..5fcf0440 100644
      ):
          """
          Load model, generator function. For regular function, call load() with the same arguments
-@@ -638,6 +1093,19 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -638,6 +1112,19 @@ class Model(Model_TPMixin, Model_LSMixin):
                  f"{self.config.architecture} loads with its target model: pass it as draft_model to the target's "
                  f"load() instead of loading it on its own"
              )
@@ -26221,7 +26242,7 @@ index 352a1e36..5fcf0440 100644
          attached = None
          with_draft = draft_model is not None and draft_model.caps.get("load_with_target")
          if with_draft:
-@@ -667,7 +1135,17 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -667,7 +1154,17 @@ class Model(Model_TPMixin, Model_LSMixin):
              # interpreter, torch, the checkpoint index) overlaps the first modules' loading
              # instead of holding up the first offloaded layer. It idles if no layer ends up
              # offloaded; unload shuts it down either way
@@ -26240,7 +26261,7 @@ index 352a1e36..5fcf0440 100644
              cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
              if cpu_layers or cpu_split:
                  from .moe_cpu_host import MoeCpuHost
-@@ -803,8 +1281,11 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -803,8 +1300,11 @@ class Model(Model_TPMixin, Model_LSMixin):
  
              free_mem()
  
@@ -26254,7 +26275,7 @@ index 352a1e36..5fcf0440 100644
  
              # Mark every attached cache usable.
              self._mark_caches_initialized()
-@@ -812,6 +1293,28 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -812,6 +1312,28 @@ class Model(Model_TPMixin, Model_LSMixin):
              if with_draft:
                  draft_model.output_device = draft_model.modules[-1].device
                  draft_model._mark_caches_initialized()
@@ -38598,10 +38619,10 @@ index 2fa3fff4..9070d675 100644
          self.gen += 1
 diff --git a/exllamav3/util/vram_backing.py b/exllamav3/util/vram_backing.py
 new file mode 100644
-index 00000000..a7abbfc7
+index 00000000..b34aa618
 --- /dev/null
 +++ b/exllamav3/util/vram_backing.py
-@@ -0,0 +1,762 @@
+@@ -0,0 +1,778 @@
 +"""
 +Windows WDDM runtime system helpers:
 +  1. disable_power_throttling() (Infernix power_throttling.cpp):
@@ -38963,6 +38984,7 @@ index 00000000..a7abbfc7
 +        self._decommitted: dict[int, int] = {}  # base_addr -> size
 +        self._judged: set[int] = set()          # allocation bases already judged
 +        self._last_evicted_bytes: int | None = None
++        self._eviction_latched: bool = False
 +        self._baseline_nonlocal_bytes: int | None = None
 +        self._baseline_sg_pinned_bytes: int = 0
 +        self._ever_released: bool = False
@@ -39047,19 +39069,18 @@ index 00000000..a7abbfc7
 +                min_nvml_free_mb = 384.0
 +        if min_local_headroom_mb is None:
 +            try:
-+                min_local_headroom_mb = float(os.environ.get("EXL3_VRAM_BACKING_MIN_LOCAL_MB", "160"))
++                min_local_headroom_mb = float(os.environ.get("EXL3_VRAM_BACKING_MIN_LOCAL_MB", "192"))
 +            except ValueError:
-+                min_local_headroom_mb = 160.0
++                min_local_headroom_mb = 192.0
 +        if max_nonlocal_delta_mb is None:
 +            try:
 +                max_nonlocal_delta_mb = float(os.environ.get("EXL3_VRAM_BACKING_MAX_SPILL_MB", "64"))
 +            except ValueError:
 +                max_nonlocal_delta_mb = 64.0
 +        try:
-+            from .wddm_vram_guard import query_wddm_vram, get_spill_guard, wddm_past_budget_enabled
++            from .wddm_vram_guard import query_wddm_vram, get_spill_guard
 +            snap = query_wddm_vram(int(device))
 +            sg = get_spill_guard(int(device))
-+            past_budget_on = wddm_past_budget_enabled()
 +        except Exception:
 +            return False
 +
@@ -39069,6 +39090,7 @@ index 00000000..a7abbfc7
 +            if ev_ok and ev_bytes > last_ev:
 +                with self._lock:
 +                    self._last_evicted_bytes = ev_bytes
++                    self._eviction_latched = True
 +                trigger = f"{reason}:wddm_evicted=+{(ev_bytes - last_ev) / 1048576.0:.1f}MiB"
 +        nvml_free_mb = (snap.nvml_free / 1048576.0) if snap.ok_nvml else None
 +        if trigger is not None:
@@ -39077,9 +39099,11 @@ index 00000000..a7abbfc7
 +            trigger = f"{reason}:nvml_free={nvml_free_mb:.0f}MiB"
 +        elif snap.ok_dxgi:
 +            local_headroom_mb = (snap.local_budget - snap.local_usage) / 1048576.0
-+            # When EXL3_WDDM_PAST_BUDGET=1 is enabled, local_usage legitimately enters WDDM's
-+            # conservative holdback while physical nvml_free still has plenty of room.
-+            if (not past_budget_on) and local_headroom_mb < min_local_headroom_mb:
++            # Always enforce DXGI local_budget headroom even when EXL3_WDDM_PAST_BUDGET=1:
++            # once local_usage approaches or exceeds local_budget, Windows VidMm may evict
++            # pages immediately even while physical nvml_free is > 400 MiB. Evicting into a
++            # MEM_DECOMMIT'd backing range triggers fatal Xid 13 / Illegal Instruction / IMA.
++            if local_headroom_mb < min_local_headroom_mb:
 +                trigger = f"{reason}:local_headroom={local_headroom_mb:.0f}MiB"
 +            elif nvml_free_mb is None or nvml_free_mb < max(min_nvml_free_mb + 128.0, 512.0):
 +                sg_base = getattr(sg, "_baseline_nonlocal", None)
@@ -39146,20 +39170,31 @@ index 00000000..a7abbfc7
 +        with self._lock:
 +            self._ensure_power_callback()
 +            self._guard_device = int(device)
-+            # Refuse to decommit when physical VRAM is already tight or spilling to sysmem:
++            if require_eviction_check and self._eviction_latched:
++                return ReleaseReport(
++                    ok=False,
++                    reason="wddm_eviction_latched",
++                    eviction_check_ok=True,
++                    evicted_bytes=int(self._last_evicted_bytes or 0),
++                    total_held_decommitted_bytes=sum(self._decommitted.values()),
++                )
++            # Refuse to decommit when physical VRAM or DXGI local_budget headroom is tight:
 +            # under cudaMallocAsync, WDDM eviction into a MEM_DECOMMIT'd backing range triggers
-+            # an immediate cudaErrorIllegalAddress.
++            # immediate cudaErrorIllegalAddress or Xid 13 cudaErrorIllegalInstruction.
 +            pre_nl = None
 +            pre_sg_pin = 0
 +            try:
-+                from .wddm_vram_guard import query_wddm_vram, get_spill_guard, wddm_past_budget_enabled
++                from .wddm_vram_guard import query_wddm_vram, get_spill_guard
 +                snap = query_wddm_vram(self._guard_device)
 +                pre_sg_pin = int(getattr(get_spill_guard(self._guard_device), "_expected_pinned_delta", 0))
++                base_free_mb = float(os.environ.get("EXL3_VRAM_BACKING_MIN_NVML_FREE_MB", "384"))
 +                if min_nvml_free_mb is None:
-+                    min_free_mb = float(os.environ.get("EXL3_VRAM_BACKING_MIN_NVML_FREE_MB", "384"))
++                    min_free_mb = base_free_mb
 +                else:
 +                    min_free_mb = float(min_nvml_free_mb)
-+                min_loc_mb = float(os.environ.get("EXL3_VRAM_BACKING_MIN_LOCAL_MB", "160"))
++                base_loc_mb = float(os.environ.get("EXL3_VRAM_BACKING_MIN_LOCAL_MB", "192"))
++                extra_hyst_mb = max(0.0, min_free_mb - base_free_mb)
++                min_loc_mb = base_loc_mb + extra_hyst_mb
 +                if snap.ok_dxgi:
 +                    pre_nl = snap.nonlocal_usage
 +                if require_eviction_check:
@@ -39169,7 +39204,7 @@ index 00000000..a7abbfc7
 +                            reason=f"vram_pressure_skip(nvml_free={snap.nvml_free / 1048576.0:.0f}MiB)",
 +                            total_held_decommitted_bytes=sum(self._decommitted.values()),
 +                        )
-+                    if (not wddm_past_budget_enabled()) and snap.ok_dxgi and ((snap.local_budget - snap.local_usage) / 1048576.0) < min_loc_mb:
++                    if snap.ok_dxgi and ((snap.local_budget - snap.local_usage) / 1048576.0) < min_loc_mb:
 +                        return ReleaseReport(
 +                            ok=False,
 +                            reason=f"vram_pressure_skip(local_headroom={(snap.local_budget - snap.local_usage) / 1048576.0:.0f}MiB)",
@@ -39183,6 +39218,7 @@ index 00000000..a7abbfc7
 +            if ev_ok:
 +                if self._last_evicted_bytes is not None and ev_bytes > self._last_evicted_bytes:
 +                    self._last_evicted_bytes = ev_bytes
++                    self._eviction_latched = True
 +                    return ReleaseReport(
 +                        ok=False,
 +                        reason=f"wddm_eviction_observed({ev_bytes})",
@@ -39281,18 +39317,19 @@ index 00000000..a7abbfc7
 +    def re_release_if_safe(
 +        self,
 +        device: int = 0,
-+        hysteresis_mb: float = 64.0,
++        hysteresis_mb: float = 128.0,
 +    ) -> ReleaseReport | None:
 +        """
 +        Fast-path re-release after a transient pressure restore (e.g. heavy prefill).
-+        O(1) no-op whenever backing pages are already decommitted or release() never ran.
-+        Requires hysteresis_mb extra NVML headroom above EXL3_VRAM_BACKING_MIN_NVML_FREE_MB
-+        to prevent restore/release oscillation near the threshold.
++        O(1) no-op whenever backing pages are already decommitted, release() never ran,
++        or a WDDM eviction has already been observed in this process.
++        Requires hysteresis_mb extra headroom above both EXL3_VRAM_BACKING_MIN_NVML_FREE_MB
++        and EXL3_VRAM_BACKING_MIN_LOCAL_MB to prevent restore/release oscillation near WDDM eviction.
 +        """
 +        if os.name != "nt":
 +            return None
 +        with self._lock:
-+            if not self._ever_released or self._decommitted:
++            if not self._ever_released or self._decommitted or self._eviction_latched:
 +                return None
 +        try:
 +            base_min = float(os.environ.get("EXL3_VRAM_BACKING_MIN_NVML_FREE_MB", "384"))
@@ -47367,10 +47404,10 @@ index 00000000..3ff8b587
 +    print("OK: test_gold_miner_s5 (3/3)", flush=True)
 diff --git a/tests/util/test_gold_miner_s6.py b/tests/util/test_gold_miner_s6.py
 new file mode 100644
-index 00000000..40aa5279
+index 00000000..3476d8d1
 --- /dev/null
 +++ b/tests/util/test_gold_miner_s6.py
-@@ -0,0 +1,838 @@
+@@ -0,0 +1,946 @@
 +"""
 +Deterministic 0-ULP unit tests for Gold Miner Season 6 (Wave-7):
 +  1. Route 1A: pinned_host_alloc_guard power-of-two sizing, exception rollback, no over-credit.
@@ -48200,6 +48237,113 @@ index 00000000..40aa5279
 +    print(f"[PASS] test_r4_wddm_prefill_chunk_guard (c1={c1}, c2={c2}, c3={c3}, c4={c4})", flush=True)
 +
 +
++def test_r4_wddm_local_budget_eviction_latch_and_boost_guard():
++    """Verify DXGI local_budget protection under EXL3_WDDM_PAST_BUDGET=1, eviction latch, and BOOST-03 DXGI cap."""
++    import os
++    from types import SimpleNamespace
++    from unittest.mock import patch
++    from exllamav3.util import vram_backing, wddm_vram_guard
++    from exllamav3.model.model import Model
++    from exllamav3.modules import BlockSparseMLP
++
++    if os.name != "nt":
++        print("[SKIP] test_r4_wddm_local_budget_eviction_latch_and_boost_guard (non-Windows)", flush=True)
++        return
++
++    # 1) Even with EXL3_WDDM_PAST_BUDGET=1 and nvml_free=476 MiB (>384), tight DXGI local_headroom
++    #    MUST trigger immediate restore AND block release() / re_release_if_safe().
++    rel = vram_backing.WddmVramCommitReleaser()
++    rel._ever_released = True
++    rel._decommitted = {0x4000: 1024 << 20}
++    reasons = []
++    rel.restore = lambda reason="manual": (reasons.append(reason), rel._decommitted.clear(), (1, 1024 << 20))[2]
++
++    over_budget_snap = wddm_vram_guard.WddmVramSnapshot(
++        ok_dxgi=True, ok_nvml=True,
++        nvml_free=476 << 20, local_budget=10300 << 20, local_usage=10350 << 20, nonlocal_usage=100 << 20,
++    )
++    with patch.dict(os.environ, {"EXL3_WDDM_PAST_BUDGET": "1"}, clear=False), \
++         patch.object(wddm_vram_guard, "query_wddm_vram", return_value=over_budget_snap):
++        assert rel.restore_if_pressure(device=0, reason="wd") is True
++        assert reasons and "local_headroom" in reasons[-1]
++        rep = rel.release(require_eviction_check=True, device=0)
++        assert rep.ok is False and "local_headroom" in rep.reason
++
++    # 2) re_release_if_safe default 128 MiB hysteresis requires BOTH nvml >= 512 and local_headroom >= 320
++    borderline_snap = wddm_vram_guard.WddmVramSnapshot(
++        ok_dxgi=True, ok_nvml=True,
++        nvml_free=600 << 20, local_budget=10500 << 20, local_usage=10250 << 20, nonlocal_usage=100 << 20,
++    )
++    with patch.dict(os.environ, {"EXL3_WDDM_PAST_BUDGET": "1"}, clear=False), \
++         patch.object(wddm_vram_guard, "query_wddm_vram", return_value=borderline_snap):
++        rep2 = rel.re_release_if_safe(device=0)
++        assert rep2 is not None and rep2.ok is False and "local_headroom" in rep2.reason
++
++    # 3) Observing any WDDM eviction latches the releaser for the remainder of the process
++    rel_ev = vram_backing.WddmVramCommitReleaser()
++    rel_ev._ever_released = True
++    rel_ev._decommitted = {0x5000: 512 << 20}
++    rel_ev._last_evicted_bytes = 10 << 20
++    rel_ev.restore = lambda reason="manual": (rel_ev._decommitted.clear(), (1, 512 << 20))[1]
++    roomy_snap = wddm_vram_guard.WddmVramSnapshot(
++        ok_dxgi=True, ok_nvml=True,
++        nvml_free=1200 << 20, local_budget=11500 << 20, local_usage=9500 << 20, nonlocal_usage=100 << 20,
++    )
++    with patch.object(wddm_vram_guard, "query_wddm_vram", return_value=roomy_snap), \
++         patch.object(vram_backing, "query_process_wddm_evicted_bytes", return_value=(True, 38 << 20)):
++        assert rel_ev.restore_if_pressure(device=0, reason="wd") is True
++        assert rel_ev._eviction_latched is True
++        assert rel_ev.re_release_if_safe(device=0) is None
++        rep_latched = rel_ev.release(require_eviction_check=True, device=0)
++        assert rep_latched.ok is False and rep_latched.reason == "wddm_eviction_latched"
++
++    # 4) BOOST-03 activate_decode_boost_slots respects DXGI local_budget headroom cap
++    class FakeMod(BlockSparseMLP):
++        def __init__(self):
++            self._boost_cap = 16
++            self._boost_active = 0
++            self._lent_active = False
++            self._boost_trellis_shapes = (1,)
++            self.device = torch.device("cuda:0")
++            self.cpu_host = SimpleNamespace(enqueue_promo=None)
++            self.prepared_cnt = 0
++
++        def boost_slot_bytes(self):
++            return 2 << 20  # 2 MiB/slot -> 4 slots = 8 MiB
++
++        def prepare_activate_boost_slots(self, cnt):
++            self.prepared_cnt = cnt
++            return None  # stop after recording planned count
++
++    fake_mod = FakeMod()
++    m = object.__new__(Model)
++    m.__iter__ = lambda self=m: iter([fake_mod])
++    # Patch Model iteration via __iter__ on a lightweight subclass
++    class FakeModel(Model):
++        def __init__(self, mods):
++            self._mods = mods
++        def __iter__(self):
++            return iter(self._mods)
++
++    fm = FakeModel([fake_mod])
++    # NVML has 1000 MiB free (plenty above 480 floor), but DXGI headroom is only 272 MiB ->
++    # after 256 MiB local floor, only 16 MiB budget -> 8 slots (2 x 4-slot steps) max instead of 16.
++    tight_dxgi_snap = wddm_vram_guard.WddmVramSnapshot(
++        ok_dxgi=True, ok_nvml=True,
++        nvml_free=1000 << 20, local_budget=10272 << 20, local_usage=10000 << 20, nonlocal_usage=0,
++    )
++    with patch.object(fm, "_query_nvml_free_bytes", return_value=1000 << 20), \
++         patch("torch.cuda.synchronize"), \
++         patch("torch.cuda.memory_reserved", return_value=0), \
++         patch("torch.cuda.memory_allocated", return_value=0), \
++         patch("torch.cuda.mem_get_info", return_value=(1000 << 20, 12282 << 20)), \
++         patch.object(wddm_vram_guard, "query_wddm_vram", return_value=tight_dxgi_snap):
++        fm.activate_decode_boost_slots()
++    assert fake_mod.prepared_cnt == 8, f"Expected DXGI-capped 8 boost slots, got {fake_mod.prepared_cnt}"
++
++    print("[PASS] test_r4_wddm_local_budget_eviction_latch_and_boost_guard", flush=True)
++
++
 +if __name__ == "__main__":
 +    test_1a_pinned_guard()
 +    test_2a_fused_topk_issue_bit_exact()
@@ -48209,6 +48353,7 @@ index 00000000..40aa5279
 +    test_r4_dspark_three_regime_xlong()
 +    test_r4_async_generator_thread_ordering_and_prio()
 +    test_r4_wddm_prefill_chunk_guard()
++    test_r4_wddm_local_budget_eviction_latch_and_boost_guard()
 diff --git a/tests/util/test_gold_miner_v031.py b/tests/util/test_gold_miner_v031.py
 new file mode 100644
 index 00000000..67f69e2a
