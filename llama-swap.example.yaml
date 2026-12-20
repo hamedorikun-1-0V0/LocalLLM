@@ -1,7 +1,9 @@
 # 模板文件：setup.ps1 会把下面路径里的默认安装目录替换成你的实际目录，生成 llama-swap.yaml。
 # 各档的 split / 锁页 / KV 页数是按 RTX 4070 Ti 12GB + 32GB 内存调的，别的机器需要自己调整。
 # EXL3_DRAFT_PROPOSAL_HEAD 若指向的 65K 4-bit 提案头文件不存在，引擎会自动平滑回退到目标模型 lm_head。
-# DFlash2 档位默认指向 v0.3.4 附带的 Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw；若继续沿用旧版 V2，直接修改 --draft-model-name 即可。
+# DFlash2 档位默认指向 v0.3.4/v0.3.5 附带的 Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw；若继续沿用旧版 V2，直接修改 --draft-model-name 即可。
+# v0.3.5 全档默认开启 EXL3_ASYNC_THREAD=1（Windows WDDM 混合异步预填分流，重预填与落盘走后台线程、解码直走主线程零提交税），
+# 且随 EXL3_RELAY_CACHE=1 自动启用 TabbyAPI F3 256-tok 系统提示词页边界对齐；旗舰档推荐 split=165 + EXL3_MOE_DECODE_BOOST_SLOTS=16。
 #
 # llama-swap configuration for local Qwen4-35B-N20B-A3B Uncensored (EXL3)
 # Default state on startup: NO model loaded (0 MB VRAM, 0 MB model RAM)
@@ -96,6 +98,7 @@ models:
       - "EXL3_HYBRID_AGREE_K=4"
       - "EXL3_BURST_SKIP_DRAFT=1"
       - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
       - "EXL3_MOE_WDDM_FLUSH=1"
       - "EXL3_RELEASE_VRAM_COMMIT=1"
       - "EXL3_WDDM_RESERVE_VRAM=1"
@@ -119,7 +122,7 @@ models:
 
   "qwen4-dflash":
     name: "Qwen4-35B Uncensored (256K + DFlash2-V3 旗舰原精档)"
-    description: "全精 4.22bpw 旗舰极速档 v0.3.4 (101基座+BOOST-03自动弹性+10~12席热槽/常规~140 T/s/BurstEdit~216 T/s)：BOOST-13避让CPU窗Warp-per-Tile批换槽 + NS-12 e2e_tv精炼DFlash2-CN-V3 + NS-07异步前瞻起草AsyncDraftAhead(SSE+14%) + BOOST-03预填零磁盘自动吐回/恢复 + WDDM压力看门狗与全栈稳定性加固 + S3 WDDM真值预订(split=155) + S2释放~9.8G Commit + S5 BurstEdit H=15 + S7 65K提案头v2/OOV环 + 单Warp最大耦合核/64M词表缓存/矢量化QSA + M7-2 FP8残差 + 弹性16K巨块预填 + M5-3 RelayCaching + Vision按需懒加载 + 512M零锁页KVMem/SSD"
+    description: "全精 4.22bpw 旗舰极速档 v0.3.5 (91基座+BOOST-03弹性+16席热槽至最高107席/BurstEdit破230 T/s/长文预填3000~3670 T/s)：AVX-VNNI 8行零溢出+P/E双门铃 + 融合topk+issue与wait+collect + Ada bsz2 MMA + NS-04打包QSA打分核 + 3档UltraLong DSpark + F3 256-tok系统页对齐RelayCaching(10x) + EXL3_ASYNC_THREAD=1混合异步预填 + WDDM预填分块护栏与零看门狗主动护盘 + BOOST-13批换槽/NS-07异步前瞻/DFlash2-CN-V3 + S2释放~10G Commit + 弹性16K巨块预填 + Vision按需懒加载 + split=165"
     useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
@@ -198,6 +201,8 @@ models:
       - "EXL3_BURST_SKIP_DRAFT=1"
       - "EXL3_DRAFT_CTX_RING=1"
       - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
+      - "EXL3_MOE_DECODE_BOOST_SLOTS=16"
       - "EXL3_MOE_WDDM_FLUSH=1"
       - "EXL3_RELEASE_VRAM_COMMIT=1"
       - "EXL3_WDDM_PAST_BUDGET=1"
@@ -219,7 +224,7 @@ models:
       --host 127.0.0.1
       --port ${PORT}
       --disable-auth true
-      --cpu-moe-split-experts 155
+      --cpu-moe-split-experts 165
       --cpu-moe-pinned-arena true
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
@@ -312,6 +317,7 @@ models:
       - "EXL3_BURST_SKIP_DRAFT=1"
       - "EXL3_DRAFT_CTX_RING=1"
       - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
       - "EXL3_MOE_WDDM_FLUSH=1"
       - "EXL3_RELEASE_VRAM_COMMIT=1"
       - "EXL3_WDDM_RESERVE_VRAM=1"
@@ -425,6 +431,7 @@ models:
       - "EXL3_BURST_SKIP_DRAFT=1"
       - "EXL3_DRAFT_CTX_RING=1"
       - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
       - "EXL3_MOE_WDDM_FLUSH=1"
       - "EXL3_RELEASE_VRAM_COMMIT=1"
       - "EXL3_WDDM_RESERVE_VRAM=1"
@@ -510,6 +517,7 @@ models:
       - "EXL3_HYBRID_AGREE_K=4"
       - "EXL3_BURST_SKIP_DRAFT=1"
       - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
       - "EXL3_MOE_WDDM_FLUSH=1"
       - "EXL3_RELEASE_VRAM_COMMIT=1"
       - "EXL3_WDDM_RESERVE_VRAM=1"
@@ -600,6 +608,7 @@ models:
       - "EXL3_HYBRID_AGREE_K=4"
       - "EXL3_BURST_SKIP_DRAFT=1"
       - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
       - "EXL3_MOE_WDDM_FLUSH=1"
       - "EXL3_RELEASE_VRAM_COMMIT=1"
       - "EXL3_WDDM_RESERVE_VRAM=1"
@@ -691,6 +700,7 @@ models:
       - "EXL3_HYBRID_AGREE_K=4"
       - "EXL3_BURST_SKIP_DRAFT=1"
       - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
       - "EXL3_MOE_WDDM_FLUSH=1"
       - "EXL3_RELEASE_VRAM_COMMIT=1"
       - "EXL3_WDDM_RESERVE_VRAM=1"

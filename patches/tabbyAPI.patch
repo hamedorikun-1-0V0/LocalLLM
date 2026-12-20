@@ -591,10 +591,10 @@ index 20ab175..490d3d2 100644
  
  | Config Option                  | Type (Default) | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 diff --git a/endpoints/OAI/utils/chat_completion.py b/endpoints/OAI/utils/chat_completion.py
-index 2d47e03..88f33ec 100644
+index 2d47e03..b7fda19 100644
 --- a/endpoints/OAI/utils/chat_completion.py
 +++ b/endpoints/OAI/utils/chat_completion.py
-@@ -29,6 +29,10 @@ from common.networking import (
+@@ -29,6 +29,15 @@ from common.networking import (
      DisconnectHandler,
  )
  from common.utils import unwrap
@@ -602,18 +602,51 @@ index 2d47e03..88f33ec 100644
 +    resolve_exact_prompt_ids,
 +    turn_token_cache,
 +)
++from endpoints.OAI.utils.system_page_align import (
++    lookup_prompt_sys_prefix_tokens,
++    maybe_align_system_prompt,
++    record_prompt_sys_prefix_tokens,
++)
  from endpoints.OAI.types.chat_completion import (
      REASONING_FIELDS,
      ChatCompletionLogprobs,
-@@ -823,6 +827,7 @@ async def _chat_stream_collector(
+@@ -678,9 +687,16 @@ async def apply_chat_template(data: ChatCompletionRequest):
+ 
+         continued_message_text = None
+         original_final_message = None
++        aligned_sys_prefix_tokens = 0
+         if data.continue_final_message:
+             original_final_message = data.messages[-1] if data.messages else None
+             continued_message_text = _mark_continued_final_message(data)
++        else:
++            aligned_msgs, aligned_sys_prefix_tokens = await maybe_align_system_prompt(
++                data, model.container, format_messages_with_template
++            )
++            if aligned_sys_prefix_tokens > 0:
++                data.messages = aligned_msgs
+ 
+         continues_reasoning = _continued_field(data) == "reasoning_content"
+         prompt, mm_embeddings, template_vars = await format_messages_with_template(
+@@ -719,6 +735,9 @@ async def apply_chat_template(data: ChatCompletionRequest):
+         if bos_token and model.container.hf_model.add_bos_token() and prompt.startswith(bos_token):
+             prompt = prompt.removeprefix(bos_token)
+ 
++        if aligned_sys_prefix_tokens > 0:
++            record_prompt_sys_prefix_tokens(prompt, aligned_sys_prefix_tokens)
++
+         return prompt, mm_embeddings
+ 
+     except KeyError as exc:
+@@ -823,6 +842,8 @@ async def _chat_stream_collector(
      streaming_mode: bool = True,
      disconnect_handler: DisconnectHandler = None,
      label: Optional[str] = None,
 +    prompt_ids=None,
++    sys_prefix_tokens: int = 0,
  ):
      """
      Starts a request on the backend and collects generations while tracking phase, for a single
-@@ -926,8 +931,9 @@ async def _chat_stream_collector(
+@@ -926,8 +947,9 @@ async def _chat_stream_collector(
      # reasoning (the grammar allows it); the client gets the JSON alone
      strip_content_lead = bool(params.json_schema)
  
@@ -624,7 +657,7 @@ index 2d47e03..88f33ec 100644
  
      try:
          new_generation = mc.stream_generate(
-@@ -939,6 +945,7 @@ async def _chat_stream_collector(
+@@ -939,6 +961,7 @@ async def _chat_stream_collector(
              reasoning_phase=phase_applied,
              channel_parser=channel_parser,
              label=label,
@@ -632,7 +665,7 @@ index 2d47e03..88f33ec 100644
          )
          generation = {"index": task_idx}
          async for generation in new_generation:
-@@ -952,6 +959,9 @@ async def _chat_stream_collector(
+@@ -952,6 +975,9 @@ async def _chat_stream_collector(
  
              text = generation.get("text", "")
              finish_reason = generation.get("finish_reason")
@@ -642,7 +675,7 @@ index 2d47e03..88f33ec 100644
  
              events = parser.feed(text) if text else []
              if finish_reason:
-@@ -1045,6 +1055,52 @@ async def _chat_stream_collector(
+@@ -1045,6 +1071,53 @@ async def _chat_stream_collector(
  
              # End
              if finish_reason:
@@ -689,58 +722,407 @@ index 2d47e03..88f33ec 100644
 +                            content=full_content,
 +                            reasoning=full_reasoning,
 +                            tool_calls=parsed_tools,
++                            sys_prefix_tokens=sys_prefix_tokens,
 +                        )
 +                    except Exception as _rec_err:
 +                        xlogger.debug(f"Exact-token turn cache record skipped: {_rec_err}")
                  break
  
          # In non-streaming mode, return everything as a single result
-@@ -1096,6 +1152,11 @@ async def stream_generate_chat_completion(
+@@ -1096,6 +1169,17 @@ async def stream_generate_chat_completion(
          # Determine if we're streaming content or reasoning_content to start with
          start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
  
 +        # Replay exact generated token IDs for prior assistant turns when available
++        sys_prefix_tokens = lookup_prompt_sys_prefix_tokens(prompt)
 +        exact_prompt_ids = await resolve_exact_prompt_ids(
-+            data, prompt, embeddings, model.container, format_messages_with_template
++            data,
++            prompt,
++            embeddings,
++            model.container,
++            format_messages_with_template,
++            sys_prefix_tokens=sys_prefix_tokens,
 +        )
 +
          # For aggregating usage
          usage_stats_list = []
  
-@@ -1119,6 +1180,7 @@ async def stream_generate_chat_completion(
+@@ -1119,6 +1203,8 @@ async def stream_generate_chat_completion(
                      streaming_mode=True,
                      disconnect_handler=disconnect_handler,
                      label=_gen_label(request, "chat/completions", data.n, idx, True),
 +                    prompt_ids=exact_prompt_ids,
++                    sys_prefix_tokens=sys_prefix_tokens,
                  )
              )
              gen_tasks.append(gen_task)
-@@ -1222,6 +1284,11 @@ async def generate_chat_completion(
+@@ -1222,6 +1308,17 @@ async def generate_chat_completion(
          # Determine if we're generating content or reasoning_content to start with
          start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
  
 +        # Replay exact generated token IDs for prior assistant turns when available
++        sys_prefix_tokens = lookup_prompt_sys_prefix_tokens(prompt)
 +        exact_prompt_ids = await resolve_exact_prompt_ids(
-+            data, prompt, embeddings, model.container, format_messages_with_template
++            data,
++            prompt,
++            embeddings,
++            model.container,
++            format_messages_with_template,
++            sys_prefix_tokens=sys_prefix_tokens,
 +        )
 +
          # Create a stream collector for each choice
          for idx in range(0, data.n):
              task_gen_params = data.model_copy(deep=True)
-@@ -1238,6 +1305,7 @@ async def generate_chat_completion(
+@@ -1238,6 +1335,8 @@ async def generate_chat_completion(
                      streaming_mode=False,
                      disconnect_handler=disconnect_handler,
                      label=_gen_label(request, "chat/completions", data.n, idx, False),
 +                    prompt_ids=exact_prompt_ids,
++                    sys_prefix_tokens=sys_prefix_tokens,
                  )
              )
              gen_tasks.append(gen_task)
+diff --git a/endpoints/OAI/utils/system_page_align.py b/endpoints/OAI/utils/system_page_align.py
+new file mode 100644
+index 0000000..b7cdd3f
+--- /dev/null
++++ b/endpoints/OAI/utils/system_page_align.py
+@@ -0,0 +1,328 @@
++"""F3: System-prompt 256-token page-boundary alignment for RelayCaching.
++
++When EXL3_RELAY_CACHE=1 (or EXL3_SYSTEM_PAGE_ALIGN > 0), multi-turn Agent prompts
++frequently mutate dynamic metadata inside the system prompt (timestamp, git status,
++open-file tree, or tool schemas). Without page-boundary alignment, adding even +1
++token shifts every subsequent conversation page by +1 token, breaking page-index
++and RoPE alignment so RelayCaching cannot zero-copy splice the unchanged suffix.
++
++By padding the trailing leading system message so the entire rendered system prefix
++(model header + tools schema + leading system messages + closing tag) lands on an
++exact multiple of `align` tokens (default 256 = ExLlamaV3 PAGE_SIZE), any mutation
++within the same page bucket keeps every following turn locked to identical page
++boundaries, allowing RelayCaching to skip 80-95%+ of prompt prefill.
++"""
++
++from __future__ import annotations
++
++from collections import OrderedDict
++import copy
++import hashlib
++import json
++import os
++import threading
++from typing import Any, Optional
++
++from common.logger import xlogger
++
++_ALIGN_CACHE_MAX = 256
++_PROMPT_SYS_LEN_CACHE_MAX = 128
++
++_cache_lock = threading.Lock()
++# Maps (sys_render_hash, add_bos, align, mode) -> (suffix_str, aligned_sys_tokens)
++_pad_cache: OrderedDict[tuple[str, bool, int, str], tuple[str, int]] = OrderedDict()
++# Maps prompt_text_hash -> aligned_sys_prefix_tokens (for turn_token_cache cross-system lookup)
++_prompt_sys_len_cache: OrderedDict[str, int] = OrderedDict()
++
++
++def _parse_align_config() -> tuple[int, int, str]:
++    """Return (align_tokens, min_sys_tokens, mode). align_tokens == 0 disables F3."""
++    raw = os.environ.get("EXL3_SYSTEM_PAGE_ALIGN", "").strip().lower()
++    if raw in ("0", "false", "no", "off"):
++        return 0, 0, "html_comment"
++    if raw:
++        try:
++            align = max(0, int(raw))
++        except ValueError:
++            align = 256
++    else:
++        # Auto-enable 256-tok alignment when RelayCaching is enabled
++        rc = os.environ.get("EXL3_RELAY_CACHE", "0").strip().lower()
++        align = 256 if rc not in ("", "0", "false", "no", "off") else 0
++
++    if align <= 1:
++        return 0, 0, "html_comment"
++
++    try:
++        min_tokens = max(0, int(os.environ.get("EXL3_SYSTEM_PAGE_ALIGN_MIN_TOKENS", "256")))
++    except ValueError:
++        min_tokens = 256
++
++    mode = os.environ.get("EXL3_SYSTEM_PAGE_ALIGN_MODE", "html_comment").strip().lower()
++    if mode not in ("html_comment", "sp_nl"):
++        mode = "html_comment"
++    return align, min_tokens, mode
++
++
++def _hash_text(s: str) -> str:
++    return hashlib.blake2b(s.encode("utf-8", errors="ignore"), digest_size=16).hexdigest()
++
++
++def record_prompt_sys_prefix_tokens(prompt_text: str, sys_prefix_tokens: int) -> None:
++    if not prompt_text or sys_prefix_tokens <= 0:
++        return
++    h = _hash_text(prompt_text)
++    with _cache_lock:
++        _prompt_sys_len_cache[h] = int(sys_prefix_tokens)
++        _prompt_sys_len_cache.move_to_end(h)
++        while len(_prompt_sys_len_cache) > _PROMPT_SYS_LEN_CACHE_MAX:
++            _prompt_sys_len_cache.popitem(last=False)
++
++
++def lookup_prompt_sys_prefix_tokens(prompt_text: str) -> int:
++    if not prompt_text:
++        return 0
++    h = _hash_text(prompt_text)
++    with _cache_lock:
++        val = _prompt_sys_len_cache.get(h, 0)
++        if val:
++            _prompt_sys_len_cache.move_to_end(h)
++        return val
++
++
++def _strip_bos_if_needed(prompt_str: str, template_vars: dict, mc) -> str:
++    bos_token = template_vars.get("bos_token")
++    if bos_token and mc.hf_model.add_bos_token() and prompt_str.startswith(bos_token):
++        return prompt_str.removeprefix(bos_token)
++    return prompt_str
++
++
++def _encode_len(mc, text: str, add_bos: bool) -> int:
++    t = mc.encode_prompt(text, add_bos=add_bos, encode_special_tokens=True, embeddings=[])
++    return int(t.shape[-1])
++
++
++def _copy_msg(msg):
++    if hasattr(msg, "model_copy"):
++        return msg.model_copy(deep=True)
++    return copy.deepcopy(msg)
++
++
++def _append_suffix_to_message(msg, suffix: str):
++    """Return a deep-copied message with `suffix` appended to its text content, or None if unsupported."""
++    if not suffix:
++        return msg
++    content = getattr(msg, "content", None)
++    if isinstance(content, str):
++        copied = _copy_msg(msg)
++        copied.content = content + suffix
++        return copied
++    if isinstance(content, list) and content:
++        last = content[-1]
++        if isinstance(last, str):
++            copied = _copy_msg(msg)
++            copied.content = list(content[:-1]) + [last + suffix]
++            return copied
++        if isinstance(last, dict) and last.get("type") == "text":
++            copied = _copy_msg(msg)
++            new_last = dict(last)
++            new_last["text"] = str(new_last.get("text") or "") + suffix
++            copied.content = list(content[:-1]) + [new_last]
++            return copied
++        if getattr(last, "type", None) == "text" and hasattr(last, "text"):
++            copied = _copy_msg(msg)
++            new_last = copied.content[-1]
++            new_last.text = str(new_last.text or "") + suffix
++            return copied
++    return None
++
++
++def _build_pad_candidate(mode: str, n_units: int, extra: str = "") -> str:
++    if n_units <= 0 and not extra:
++        return ""
++    if mode == "html_comment":
++        inner = (" \n" * max(0, n_units)) + extra
++        return "\n<!-- " + inner + " -->"
++    return (" \n" * max(0, n_units)) + extra
++
++
++async def _find_exact_suffix(
++    sys_messages: list,
++    base_tv: dict,
++    mc,
++    format_messages_fn,
++    add_bos: bool,
++    base_len: int,
++    target_len: int,
++    mode: str,
++) -> Optional[str]:
++    need = target_len - base_len
++    if need <= 0:
++        return ""
++
++    async def measure(suffix: str) -> Optional[int]:
++        patched = _append_suffix_to_message(sys_messages[-1], suffix)
++        if patched is None:
++            return None
++        cand_msgs = list(sys_messages[:-1]) + [patched]
++        s, _, tv_out = await format_messages_fn(cand_msgs, base_tv)
++        s = _strip_bos_if_needed(s, tv_out, mc)
++        return _encode_len(mc, s, add_bos=add_bos)
++
++    # For very small remainders (1-3 tokens), an HTML comment wrapper alone may exceed `need`.
++    # Try compact whitespace fillers first so we never spill into an extra 256-token page.
++    if need <= 4:
++        for tiny in (" ", "\n", " \n", "\n ", " \n ", "\n \n", " \n \n", "\n \n ", " \n \n "):
++            L = await measure(tiny)
++            if L == target_len:
++                return tiny
++
++    # Binary search `n_units` for the primary mode
++    lo, hi = 0, need * 3 + 8
++    while lo <= hi:
++        mid = (lo + hi) // 2
++        cand = _build_pad_candidate(mode, mid)
++        L = await measure(cand)
++        if L is None:
++            return None
++        if L == target_len:
++            return cand
++        if L < target_len:
++            lo = mid + 1
++        else:
++            hi = mid - 1
++
++    # Local fine-tuning around `lo` in case BPE unit stride jumped by 2 tokens
++    extras = ("", " ", "\n", " \n", "  ", ".", "-", " .", " -")
++    for delta in (0, -1, 1, -2, 2, -3, 3):
++        u = max(0, lo + delta)
++        for ex in extras:
++            cand = _build_pad_candidate(mode, u, ex)
++            L = await measure(cand)
++            if L == target_len:
++                return cand
++
++    # Fallback to sp_nl if html_comment wrapper overshot a tiny gap
++    if mode != "sp_nl":
++        return await _find_exact_suffix(
++            sys_messages, base_tv, mc, format_messages_fn, add_bos, base_len, target_len, "sp_nl"
++        )
++    return None
++
++
++async def maybe_align_system_prompt(
++    data,
++    mc,
++    format_messages_fn,
++) -> tuple[list, int]:
++    """Optionally align the leading system-prompt block to an exact page-size multiple.
++
++    Returns (aligned_messages, aligned_sys_prefix_tokens).
++    Never mutates the caller's original message objects in place.
++    `aligned_sys_prefix_tokens` is 0 when alignment did not run or no leading system exists.
++    """
++    align, min_tokens, mode = _parse_align_config()
++    messages = getattr(data, "messages", None)
++    if (
++        align <= 1
++        or not messages
++        or getattr(data, "continue_final_message", False)
++        or getattr(mc, "prompt_template", None) is None
++        or not hasattr(mc, "encode_prompt")
++    ):
++        return messages or [], 0
++
++    # Locate contiguous leading system messages
++    sys_end = 0
++    for m in messages:
++        if getattr(m, "role", None) in ("system", "developer"):
++            sys_end += 1
++        else:
++            break
++    if sys_end == 0:
++        return messages, 0
++
++    # Ensure last leading system message is text-appendable
++    if _append_suffix_to_message(messages[sys_end - 1], " ") is None:
++        return messages, 0
++
++    add_bos = (
++        data.add_bos_token
++        if getattr(data, "add_bos_token", None) is not None
++        else mc.hf_model.add_bos_token()
++    )
++    add_bos = bool(add_bos and getattr(mc, "bos_token_id", None) is not None)
++
++    tv_sys = dict(getattr(data, "template_vars", None) or {})
++    tv_sys["add_generation_prompt"] = False
++    sys_msgs = messages[:sys_end]
++
++    try:
++        base_sys_str, _, tv_out = await format_messages_fn(sys_msgs, tv_sys)
++        base_sys_str = _strip_bos_if_needed(base_sys_str, tv_out, mc)
++    except Exception as e:
++        xlogger.debug(f"F3 system page alignment skipped (template render): {e}")
++        return messages, 0
++
++    cache_key = (_hash_text(base_sys_str), add_bos, align, mode)
++    with _cache_lock:
++        cached = _pad_cache.get(cache_key)
++        if cached is not None:
++            _pad_cache.move_to_end(cache_key)
++            suffix, aligned_len = cached
++            if not suffix:
++                return messages, aligned_len
++            patched = _append_suffix_to_message(messages[sys_end - 1], suffix)
++            if patched is None:
++                return messages, 0
++            return list(messages[: sys_end - 1]) + [patched] + list(messages[sys_end:]), aligned_len
++
++    try:
++        base_len = _encode_len(mc, base_sys_str, add_bos=add_bos)
++    except Exception as e:
++        xlogger.debug(f"F3 system page alignment skipped (encode): {e}")
++        return messages, 0
++
++    if base_len < min_tokens:
++        with _cache_lock:
++            _pad_cache[cache_key] = ("", 0)
++            while len(_pad_cache) > _ALIGN_CACHE_MAX:
++                _pad_cache.popitem(last=False)
++        return messages, 0
++
++    rem = base_len % align
++    if rem == 0:
++        with _cache_lock:
++            _pad_cache[cache_key] = ("", base_len)
++            while len(_pad_cache) > _ALIGN_CACHE_MAX:
++                _pad_cache.popitem(last=False)
++        return messages, base_len
++
++    target_len = base_len + (align - rem)
++    try:
++        suffix = await _find_exact_suffix(
++            sys_msgs, tv_sys, mc, format_messages_fn, add_bos, base_len, target_len, mode
++        )
++    except Exception as e:
++        xlogger.debug(f"F3 system page alignment skipped (search): {e}")
++        return messages, 0
++
++    if suffix is None:
++        return messages, 0
++
++    patched = _append_suffix_to_message(messages[sys_end - 1], suffix)
++    if patched is None:
++        return messages, 0
++
++    aligned_messages = list(messages[: sys_end - 1]) + [patched] + list(messages[sys_end:])
++    with _cache_lock:
++        _pad_cache[cache_key] = (suffix, target_len)
++        _pad_cache.move_to_end(cache_key)
++        while len(_pad_cache) > _ALIGN_CACHE_MAX:
++            _pad_cache.popitem(last=False)
++
++    xlogger.debug(
++        f"F3 system page alignment: {base_len} -> {target_len} tokens "
++        f"(+{target_len - base_len}, align={align}, mode={mode})"
++    )
++    return aligned_messages, target_len
 diff --git a/endpoints/OAI/utils/turn_token_cache.py b/endpoints/OAI/utils/turn_token_cache.py
 new file mode 100644
-index 0000000..35b92cd
+index 0000000..7b8075e
 --- /dev/null
 +++ b/endpoints/OAI/utils/turn_token_cache.py
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,427 @@
 +"""Exact-token turn cache for multi-turn KV & recurrent prefix reuse.
 +
 +Records the exact generated token IDs (including thinking/reasoning tokens and
@@ -854,6 +1236,10 @@ index 0000000..35b92cd
 +        self.max_entries = max_entries
 +        self._lock = threading.Lock()
 +        self._entries: OrderedDict[tuple[str, str], ExactTurnEntry] = OrderedDict()
++        # Secondary index keyed by (aligned_sys_prefix_tokens, post_sys_prefix_hash, assistant_sig)
++        # so F3 page-aligned system-prompt edits still replay exact prior assistant token IDs
++        # (including hidden reasoning tokens) for RelayCaching zero-copy suffix splicing.
++        self._post_sys_entries: OrderedDict[tuple[int, str, str], ExactTurnEntry] = OrderedDict()
 +        self._persist_path: Optional[str] = None
 +        self._loaded_from_disk = False
 +
@@ -883,10 +1269,15 @@ index 0000000..35b92cd
 +            if isinstance(rows, list):
 +                for r in rows[-self.max_entries :]:
 +                    key = (str(r["p"]), str(r["a"]))
-+                    self._entries[key] = ExactTurnEntry(
++                    ent = ExactTurnEntry(
 +                        token_ids=tuple(int(x) for x in r["ids"]),
 +                        reasoning_sig=str(r.get("r", "")),
 +                    )
++                    self._entries[key] = ent
++                    sp = int(r.get("s", 0) or 0)
++                    ps = str(r.get("ps", "") or "")
++                    if sp >= 256 and ps:
++                        self._post_sys_entries[(sp, ps, key[1])] = ent
 +                xlogger.info(
 +                    f"Exact-token turn cache: restored {len(self._entries)} turn(s) from disk"
 +                )
@@ -911,6 +1302,7 @@ index 0000000..35b92cd
 +        content: Any,
 +        reasoning: Optional[str],
 +        tool_calls: Any,
++        sys_prefix_tokens: int = 0,
 +    ) -> None:
 +        if not prompt_ids or not generated_ids:
 +            return
@@ -920,6 +1312,11 @@ index 0000000..35b92cd
 +        key = (p_hash, a_sig)
 +        entry = ExactTurnEntry(token_ids=tuple(int(x) for x in generated_ids), reasoning_sig=r_sig)
 +
++        sp = int(sys_prefix_tokens or 0)
++        ps_hash = ""
++        if sp >= 256 and len(prompt_ids) - sp >= 4:
++            ps_hash = _hash_token_ids(prompt_ids[sp:])
++
 +        snapshot = None
 +        path = None
 +        with self._lock:
@@ -928,12 +1325,26 @@ index 0000000..35b92cd
 +            self._entries.move_to_end(key)
 +            while len(self._entries) > self.max_entries:
 +                self._entries.popitem(last=False)
++            if ps_hash:
++                ps_key = (sp, ps_hash, a_sig)
++                self._post_sys_entries[ps_key] = entry
++                self._post_sys_entries.move_to_end(ps_key)
++                while len(self._post_sys_entries) > self.max_entries:
++                    self._post_sys_entries.popitem(last=False)
 +            if self._persist_path:
 +                path = self._persist_path
-+                snapshot = [
-+                    {"p": k[0], "a": k[1], "r": v.reasoning_sig, "ids": list(v.token_ids)}
-+                    for k, v in self._entries.items()
-+                ]
++                # Map ExactTurnEntry id -> (sp, ps_hash) for persistence
++                ps_by_entry: dict[int, tuple[int, str]] = {}
++                for (s_len, ps_h, _), ev in self._post_sys_entries.items():
++                    ps_by_entry[id(ev)] = (s_len, ps_h)
++                snapshot = []
++                for k, v in self._entries.items():
++                    row = {"p": k[0], "a": k[1], "r": v.reasoning_sig, "ids": list(v.token_ids)}
++                    ps_meta = ps_by_entry.get(id(v))
++                    if ps_meta is not None:
++                        row["s"] = ps_meta[0]
++                        row["ps"] = ps_meta[1]
++                    snapshot.append(row)
 +        if snapshot is not None:
 +            threading.Thread(
 +                target=self._save_to_disk_unlocked,
@@ -947,22 +1358,36 @@ index 0000000..35b92cd
 +        content: Any,
 +        client_reasoning: Optional[str],
 +        tool_calls: Any,
++        sys_prefix_tokens: int = 0,
 +    ) -> Optional[ExactTurnEntry]:
 +        if not prefix_ids:
 +            return None
 +        p_hash = _hash_token_ids(prefix_ids)
 +        a_sig = _assistant_signature(content, tool_calls)
 +        key = (p_hash, a_sig)
++        sp = int(sys_prefix_tokens or 0)
++        ps_key = (
++            (sp, _hash_token_ids(prefix_ids[sp:]), a_sig)
++            if (sp >= 256 and len(prefix_ids) - sp >= 4)
++            else None
++        )
 +        with self._lock:
 +            self._ensure_loaded_locked()
 +            entry = self._entries.get(key)
++            used_post_sys = False
++            if entry is None and ps_key is not None:
++                entry = self._post_sys_entries.get(ps_key)
++                used_post_sys = entry is not None
 +            if entry is None:
 +                return None
 +            # Respect explicit user edits to reasoning_content
 +            client_r_sig = _reasoning_signature(client_reasoning)
 +            if client_r_sig and entry.reasoning_sig and client_r_sig != entry.reasoning_sig:
 +                return None
-+            self._entries.move_to_end(key)
++            if used_post_sys and ps_key is not None:
++                self._post_sys_entries.move_to_end(ps_key)
++            else:
++                self._entries.move_to_end(key)
 +            return entry
 +
 +
@@ -999,6 +1424,7 @@ index 0000000..35b92cd
 +    mm_embeddings,
 +    mc,
 +    format_messages_fn,
++    sys_prefix_tokens: int = 0,
 +) -> Optional[torch.Tensor]:
 +    """Assemble exact prompt token IDs by replaying cached assistant turns where possible.
 +
@@ -1064,6 +1490,7 @@ index 0000000..35b92cd
 +                content=msg.content,
 +                client_reasoning=getattr(msg, "reasoning_content", None),
 +                tool_calls=getattr(msg, "tool_calls", None),
++                sys_prefix_tokens=sys_prefix_tokens,
 +            )
 +            tv_after = dict(base_tv)
 +            tv_after["add_generation_prompt"] = False
@@ -1363,6 +1790,439 @@ index b904ec9..bf07035 100644
          except RuntimeError as exc:
              raise SystemExit(str(exc)) from None
  
+diff --git a/tests/test_f3_system_page_align.py b/tests/test_f3_system_page_align.py
+new file mode 100644
+index 0000000..7a316b7
+--- /dev/null
++++ b/tests/test_f3_system_page_align.py
+@@ -0,0 +1,427 @@
++"""Deterministic unit tests for F3 system-prompt 256-token page alignment
++and cross-system-edit ExactTokenTurnCache replay.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import pathlib
++import tempfile
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++
++import torch
++
++from common import model
++from common.templating import PromptTemplate
++from endpoints.OAI.types.chat_completion import ChatCompletionMessage, ChatCompletionRequest
++from endpoints.OAI.utils import chat_completion as cc_mod
++from endpoints.OAI.utils import system_page_align as f3_mod
++from endpoints.OAI.utils.turn_token_cache import (
++    ExactTokenTurnCache,
++    resolve_exact_prompt_ids,
++)
++
++_DEFAULT_MODEL_DIR = (
++    pathlib.Path(__file__).resolve().parents[3]
++    / "models"
++    / "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
++)
++QWEN4_MODEL_DIR = pathlib.Path(
++    os.environ.get("EXL3_TEST_MODEL_DIR", str(_DEFAULT_MODEL_DIR))
++)
++
++
++class _SimpleWordTokenizer:
++    """Minimal deterministic tokenizer for standalone environments without model files."""
++
++    def __init__(self):
++        self.eos_token_id = 2
++        self._vocab = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
++
++    def encode(self, text: str, add_bos: bool = False, encode_special_tokens: bool = True):
++        # Split on special tokens and whitespace/chars so each unit adds ~1 token cleanly
++        import re
++
++        tokens = re.findall(r"<\|im_start\|>|<\|im_end\|>|</?think>|\S+|\s", text)
++        ids = []
++        for t in tokens:
++            if t not in self._vocab:
++                self._vocab[t] = len(self._vocab) + 10
++            ids.append(self._vocab[t])
++        return torch.tensor([ids], dtype=torch.long)
++
++    def decode(self, tensor, decode_special_tokens: bool = True):
++        inv = {v: k for k, v in self._vocab.items()}
++        flat = tensor.flatten().tolist()
++        return "".join(inv.get(int(i), "") for i in flat)
++
++
++def _make_real_qwen4_container():
++    """Load real Qwen4 Tokenizer + chat_template.jinja without loading 35B weights."""
++    import sys
++
++    try:
++        from exllamav3 import Config, Tokenizer
++    except ImportError:
++        exl3_src = str(pathlib.Path(__file__).resolve().parents[2] / "exllamav3")
++        if exl3_src not in sys.path:
++            sys.path.insert(0, exl3_src)
++        from exllamav3 import Config, Tokenizer
++
++    cfg = Config.from_directory(str(QWEN4_MODEL_DIR))
++    tok = Tokenizer.from_config(cfg)
++    tmpl_text = (QWEN4_MODEL_DIR / "chat_template.jinja").read_text(encoding="utf-8")
++    pt = PromptTemplate("qwen4", tmpl_text)
++
++    def encode_prompt(text: str, add_bos: bool = False, encode_special_tokens: bool = True, embeddings=None):
++        return tok.encode(text, add_bos=add_bos, encode_special_tokens=encode_special_tokens)
++
++    return SimpleNamespace(
++        prompt_template=pt,
++        tokenizer=tok,
++        encode_prompt=encode_prompt,
++        bos_token_id=getattr(tok, "bos_token_id", None),
++        hf_model=SimpleNamespace(add_bos_token=lambda: False),
++        use_vision=False,
++        inkling=False,
++        harmony=False,
++        muse_glimmer=False,
++        reasoning=True,
++        reasoning_start_token="<think>",
++        reasoning_end_token="</think>",
++        start_in_reasoning="auto",
++        template_vars_default={},
++        template_vars_force={},
++        get_special_tokens=lambda: {"eos_token": "<|im_end|>"},
++    )
++
++
++class F3ConfigTests(unittest.TestCase):
++    def test_auto_enable_with_relay_cache_and_overrides(self):
++        with patch.dict(os.environ, {}, clear=True):
++            self.assertEqual(f3_mod._parse_align_config()[0], 0)
++        with patch.dict(os.environ, {"EXL3_RELAY_CACHE": "1"}, clear=True):
++            align, min_tok, mode = f3_mod._parse_align_config()
++            self.assertEqual((align, min_tok, mode), (256, 256, "html_comment"))
++        with patch.dict(
++            os.environ,
++            {"EXL3_RELAY_CACHE": "1", "EXL3_SYSTEM_PAGE_ALIGN": "0"},
++            clear=True,
++        ):
++            self.assertEqual(f3_mod._parse_align_config()[0], 0)
++        with patch.dict(
++            os.environ,
++            {
++                "EXL3_SYSTEM_PAGE_ALIGN": "128",
++                "EXL3_SYSTEM_PAGE_ALIGN_MIN_TOKENS": "64",
++                "EXL3_SYSTEM_PAGE_ALIGN_MODE": "sp_nl",
++            },
++            clear=True,
++        ):
++            self.assertEqual(f3_mod._parse_align_config(), (128, 64, "sp_nl"))
++
++
++class F3ExactTurnCacheTests(unittest.TestCase):
++    def test_secondary_index_short_user_and_disk_roundtrip(self):
++        with tempfile.TemporaryDirectory() as td:
++            persist_file = os.path.join(td, "turn_token_cache.json")
++            cache = ExactTokenTurnCache(max_entries=16)
++            cache._loaded_from_disk = True
++            cache._persist_path = persist_file
++
++            sys_v1 = list(range(1000, 1512))  # 512 tokens (aligned)
++            sys_v2 = list(range(2000, 2512))  # 512 tokens (edited system, same aligned bucket)
++            # Even a very short post-system user turn (10 tokens >= 4) must be indexed!
++            post_sys_short = [91, 92, 93, 94, 95, 96, 97, 98, 99, 100]
++            gen_ids = [3, 501, 502, 503, 4, 601, 602, 2]
++
++            cache.record(
++                prompt_ids=sys_v1 + post_sys_short,
++                generated_ids=gen_ids,
++                content="Done!",
++                reasoning="hidden thought steps",
++                tool_calls=None,
++                sys_prefix_tokens=512,
++            )
++
++            # 1) Exact lookup with same system hits primary index
++            e1 = cache.lookup(
++                sys_v1 + post_sys_short,
++                content="Done!",
++                client_reasoning=None,
++                tool_calls=None,
++                sys_prefix_tokens=512,
++            )
++            self.assertIsNotNone(e1)
++            self.assertEqual(list(e1.token_ids), gen_ids)
++
++            # 2) Edited system prompt (same aligned sys_prefix_tokens=512, omitted reasoning) hits secondary index
++            e2 = cache.lookup(
++                sys_v2 + post_sys_short,
++                content="Done!",
++                client_reasoning=None,
++                tool_calls=None,
++                sys_prefix_tokens=512,
++            )
++            self.assertIsNotNone(e2)
++            self.assertEqual(list(e2.token_ids), gen_ids)
++
++            # 3) Explicit user edit to reasoning_content must reject replay
++            e_edit = cache.lookup(
++                sys_v2 + post_sys_short,
++                content="Done!",
++                client_reasoning="manually rewritten thought",
++                tool_calls=None,
++                sys_prefix_tokens=512,
++            )
++            self.assertIsNone(e_edit)
++
++            # 4) Different aligned page bucket (e.g. 768) must NOT collide
++            e_diff_sp = cache.lookup(
++                list(range(3000, 3768)) + post_sys_short,
++                content="Done!",
++                client_reasoning=None,
++                tool_calls=None,
++                sys_prefix_tokens=768,
++            )
++            self.assertIsNone(e_diff_sp)
++
++            # 5) Wait for async disk save & verify reload preserves secondary index + backward compatibility
++            import time
++
++            for _ in range(100):
++                if os.path.exists(persist_file):
++                    break
++                time.sleep(0.01)
++            self.assertTrue(os.path.exists(persist_file))
++            saved = json.loads(pathlib.Path(persist_file).read_text(encoding="utf-8"))
++            self.assertEqual(len(saved), 1)
++            self.assertEqual(saved[0].get("s"), 512)
++            self.assertTrue(bool(saved[0].get("ps")))
++
++            # Append a legacy row (no "s"/"ps" fields) to test backward compatibility
++            saved.append({"p": "legacy_p", "a": "legacy_a", "r": "", "ids": [7, 8, 9]})
++            pathlib.Path(persist_file).write_text(json.dumps(saved), encoding="utf-8")
++
++            cache2 = ExactTokenTurnCache(max_entries=16)
++            with patch.object(cache2, "_resolve_persist_path", return_value=persist_file):
++                e_reload = cache2.lookup(
++                    sys_v2 + post_sys_short,
++                    content="Done!",
++                    client_reasoning=None,
++                    tool_calls=None,
++                    sys_prefix_tokens=512,
++                )
++            self.assertIsNotNone(e_reload)
++            self.assertEqual(list(e_reload.token_ids), gen_ids)
++
++
++@unittest.skipUnless(
++    QWEN4_MODEL_DIR.is_dir() and (QWEN4_MODEL_DIR / "chat_template.jinja").is_file(),
++    "Real Qwen4 model tokenizer/template not found on disk",
++)
++class F3RealQwen4EndToEndTests(unittest.IsolatedAsyncioTestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.mc = _make_real_qwen4_container()
++
++    def setUp(self):
++        with f3_mod._cache_lock:
++            f3_mod._pad_cache.clear()
++            f3_mod._prompt_sys_len_cache.clear()
++
++    async def test_all_255_remainders_exact_alignment_and_zero_boundary_drift(self):
++        """Sweep EVERY remainder 1..255 (plus trailing whitespace/punctuation/comment-close variants
++        and tools schema) using the real Qwen4 tokenizer & Jinja template."""
++        tok = self.mc.tokenizer
++        base_rules = "\n".join(
++            f"- Rule {i}: Verify paths, preserve unrelated edits, and check deterministic outputs."
++            for i in range(1, 25)
++        )
++        # Verify base length is already >= 256 tokens
++        with patch.object(model, "container", self.mc), patch.dict(
++            os.environ, {"EXL3_RELAY_CACHE": "1", "EXL3_SYSTEM_PAGE_ALIGN": "256"}, clear=False
++        ):
++            # Build a ladder of system strings covering EVERY remainder 0..255
++            # Using alternating single-token ASCII words (" a" / " b") guarantees +1 token per step.
++            seen_rems: dict[int, str] = {}
++            cur = base_rules + "\nTags:"
++            for step in range(400):
++                tv = {"add_generation_prompt": False, "tools": None, "functions": None}
++                s_msg = [ChatCompletionMessage(role="system", content=cur)]
++                rendered, _, _ = await cc_mod.format_messages_with_template(s_msg, tv)
++                n_tok = int(tok.encode(rendered, add_bos=False, encode_special_tokens=True).shape[-1])
++                rem = n_tok % 256
++                if rem not in seen_rems:
++                    seen_rems[rem] = cur
++                if len(seen_rems) == 256:
++                    break
++                cur = cur + (" a" if step % 2 == 0 else " b")
++
++            self.assertEqual(
++                len(seen_rems),
++                256,
++                f"Did not cover all 256 remainders (got {len(seen_rems)})",
++            )
++
++            # Check ALL 256 remainders (0..255) for exact target_len AND full-prompt zero boundary drift
++            user_msg = ChatCompletionMessage(role="user", content="Explain lock ordering in 1 sentence.")
++            user_only_str = "<|im_start|>user\nExplain lock ordering in 1 sentence.<|im_end|>\n<|im_start|>assistant\n<think>"
++            expected_tail_ids = tok.encode(user_only_str, add_bos=False, encode_special_tokens=True).flatten().tolist()
++
++            for rem in range(256):
++                orig_sys_text = seen_rems[rem]
++                orig_sys_msg = ChatCompletionMessage(role="system", content=orig_sys_text)
++                req = ChatCompletionRequest(messages=[orig_sys_msg, user_msg])
++
++                prompt, _ = await cc_mod.apply_chat_template(req)
++                # Caller's original message object must NEVER be mutated in place
++                self.assertEqual(orig_sys_msg.content, orig_sys_text)
++
++                sys_len = f3_mod.lookup_prompt_sys_prefix_tokens(prompt)
++                self.assertGreaterEqual(sys_len, 256, f"rem={rem} failed to record sys_prefix_tokens")
++                self.assertEqual(sys_len % 256, 0, f"rem={rem} sys_len={sys_len} not multiple of 256")
++
++                full_ids = tok.encode(prompt, add_bos=False, encode_special_tokens=True).flatten().tolist()
++                self.assertEqual(
++                    full_ids[sys_len:],
++                    expected_tail_ids,
++                    f"BPE boundary drift at rem={rem} (sys_len={sys_len})!",
++                )
++
++            # Check tricky trailing characters + tools schema + list content
++            sample_tools = [
++                {
++                    "type": "function",
++                    "function": {
++                        "name": "read_file",
++                        "description": "Read a workspace file by absolute path.",
++                        "parameters": {
++                            "type": "object",
++                            "properties": {"path": {"type": "string"}},
++                            "required": ["path"],
++                        },
++                    },
++                }
++            ]
++            for extra_end in ("", " ", "   ", "\n", "\n\n", ".", "-->", "```"):
++                sys_m = ChatCompletionMessage(role="system", content=base_rules + extra_end)
++                req = ChatCompletionRequest(messages=[sys_m, user_msg], tools=sample_tools)
++                prompt, _ = await cc_mod.apply_chat_template(req)
++                sys_len = f3_mod.lookup_prompt_sys_prefix_tokens(prompt)
++                self.assertGreater(sys_len, 0)
++                self.assertEqual(sys_len % 256, 0)
++                full_ids = tok.encode(prompt, add_bos=False, encode_special_tokens=True).flatten().tolist()
++                self.assertEqual(full_ids[sys_len:], expected_tail_ids)
++
++            # Check list-of-dict text content (OpenAI multipart system message)
++            list_sys = ChatCompletionMessage(
++                role="system",
++                content=[{"type": "text", "text": base_rules + "\nPart 2."}],
++            )
++            req_list = ChatCompletionRequest(messages=[list_sys, user_msg])
++            prompt_list, _ = await cc_mod.apply_chat_template(req_list)
++            sys_len_list = f3_mod.lookup_prompt_sys_prefix_tokens(prompt_list)
++            self.assertGreater(sys_len_list, 0)
++            self.assertEqual(sys_len_list % 256, 0)
++            full_list_ids = tok.encode(prompt_list, add_bos=False, encode_special_tokens=True).flatten().tolist()
++            self.assertEqual(full_list_ids[sys_len_list:], expected_tail_ids)
++
++    async def test_f3_plus_turn_token_cache_full_multiturn_relay_alignment(self):
++        """End-to-end TabbyAPI pipeline test:
++        Turn 1 records exact generated tokens (including hidden <think>...</think> tokens).
++        Turn 2 edits System Prompt (+26 tokens inside the same 256-tok page bucket) AND client
++        omits historical reasoning_content.
++        Assert resolve_exact_prompt_ids replays Turn 1's exact hidden <think> token IDs and that
++        Turn 1 & Turn 2 token sequences match 100% identically at EVERY index >= sys_prefix_tokens!
++        """
++        tok = self.mc.tokenizer
++        local_cache = ExactTokenTurnCache(max_entries=32)
++        local_cache._loaded_from_disk = True
++
++        sys_v1 = (
++            "You are a coding agent.\n"
++            "Current time: 2026-12-20 17:00.\n"
++            "Git status: clean.\n"
++            + "\n".join(
++                f"- Policy {i}: Keep patches minimal, deterministic, and verify all unit tests."
++                for i in range(1, 35)
++            )
++        )
++        sys_v2 = sys_v1.replace(
++            "Current time: 2026-12-20 17:00.\nGit status: clean.",
++            "Current time: 2026-12-20 17:08.\nGit status: modified draft_confidence.py, system_page_align.py (+42/-7).",
++        )
++        user_t1 = ChatCompletionMessage(role="user", content="Check lock ordering briefly.")
++        user_t2 = ChatCompletionMessage(role="user", content="Now list 2 edge cases.")
++
++        with patch.object(model, "container", self.mc), \
++             patch("endpoints.OAI.utils.turn_token_cache.turn_token_cache", local_cache), \
++             patch.dict(os.environ, {"EXL3_RELAY_CACHE": "1", "EXL3_SYSTEM_PAGE_ALIGN": "256"}, clear=False):
++            # --- Turn 1 ---
++            req1 = ChatCompletionRequest(
++                messages=[ChatCompletionMessage(role="system", content=sys_v1), user_t1]
++            )
++            prompt1, emb1 = await cc_mod.apply_chat_template(req1)
++            sp1 = f3_mod.lookup_prompt_sys_prefix_tokens(prompt1)
++            self.assertGreaterEqual(sp1, 256)
++            self.assertEqual(sp1 % 256, 0)
++
++            p1_ids = tok.encode(prompt1, add_bos=False, encode_special_tokens=True).flatten().tolist()
++            # Simulate model generating hidden thinking + final answer + <|im_end|>
++            raw_gen_text = "Let me check _gen_lock and _pending_lock carefully.\nNo deadlock found.</think>Acquire _gen_lock before calling _drain_pending_locked().<|im_end|>"
++            gen1_ids = tok.encode(raw_gen_text, add_bos=False, encode_special_tokens=True).flatten().tolist()
++            local_cache.record(
++                prompt_ids=p1_ids,
++                generated_ids=gen1_ids,
++                content="Acquire _gen_lock before calling _drain_pending_locked().",
++                reasoning="Let me check _gen_lock and _pending_lock carefully.\nNo deadlock found.",
++                tool_calls=None,
++                sys_prefix_tokens=sp1,
++            )
++
++            # --- Turn 2: edited system prompt + client omits historical reasoning_content! ---
++            asst_t1_client = ChatCompletionMessage(
++                role="assistant",
++                content="Acquire _gen_lock before calling _drain_pending_locked().",
++                # reasoning_content intentionally omitted, as OpenAI clients do!
++            )
++            req2 = ChatCompletionRequest(
++                messages=[
++                    ChatCompletionMessage(role="system", content=sys_v2),
++                    user_t1,
++                    asst_t1_client,
++                    user_t2,
++                ]
++            )
++            prompt2, emb2 = await cc_mod.apply_chat_template(req2)
++            sp2 = f3_mod.lookup_prompt_sys_prefix_tokens(prompt2)
++            self.assertEqual(sp2, sp1, "Edited system prompt should land in identical 256-tok page bucket")
++
++            exact_t2 = await resolve_exact_prompt_ids(
++                req2,
++                prompt2,
++                emb2,
++                self.mc,
++                cc_mod.format_messages_with_template,
++                sys_prefix_tokens=sp2,
++            )
++            self.assertIsNotNone(exact_t2, "Expected Turn-1 assistant hidden <think> to be replayed!")
++            p2_ids = exact_t2.flatten().tolist()
++
++            # Verify Turn 1 full sequence (prompt1 + gen1) and Turn 2 sequence match 100%
++            # bit-for-bit at EVERY token position from sp1 through the end of Turn 1!
++            t1_full = p1_ids + gen1_ids
++            self.assertNotEqual(p1_ids[:sp1], p2_ids[:sp2], "System prompt tokens should genuinely differ")
++            self.assertEqual(
++                p2_ids[sp2 : len(t1_full)],
++                t1_full[sp1:],
++                "Post-system token IDs (including replayed hidden <think>) must align 100% for RelayCaching!",
++            )
++
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/tests/test_lora.py b/tests/test_lora.py
 new file mode 100644
 index 0000000..e17ac84
