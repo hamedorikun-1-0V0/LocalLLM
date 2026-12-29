@@ -1,7 +1,7 @@
 # 模板文件：setup.ps1 会把下面路径里的默认安装目录替换成你的实际目录，复制为 src\tabbyAPI\config.yml。
 # TabbyAPI configuration tuned for RTX 4070 Ti (12 GB) + i5-14600KF (14C/20T) + 32 GB DDR4 + NVMe
 # Profile: Keep Vision + 256K Context + Low RAM Footprint (~40-46 T/s)
-# Model: komeijishiki/Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8
+# Model: komeijishiki/Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8
 
 network:
   host: 127.0.0.1
@@ -23,7 +23,7 @@ logging:
 model:
   # Windows path without quotes (per TabbyAPI config spec)
   model_dir: D:\LocalLLM\models
-  model_name: Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8
+  model_name: Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8
   backend: exllamav3
 
   # 256K context via tiered pinned-RAM QSA KV (PR #661: EXL3_QSA_KV_SYSMEM=1)

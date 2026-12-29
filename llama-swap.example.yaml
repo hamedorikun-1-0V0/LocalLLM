@@ -2,10 +2,10 @@
 # 各档的 split / 锁页 / KV 页数是按 RTX 4070 Ti 12GB + 32GB 内存调的，别的机器需要自己调整。
 # EXL3_DRAFT_PROPOSAL_HEAD 若指向的 65K 4-bit 提案头文件不存在，引擎会自动平滑回退到目标模型 lm_head。
 # DFlash2 档位默认指向 v0.3.4/v0.3.5 附带的 Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw；若继续沿用旧版 V2，直接修改 --draft-model-name 即可。
-# v0.3.5/v0.3.6 全档默认开启 EXL3_ASYNC_THREAD=1（Windows WDDM 混合异步预填与取消清理卸载），
-# 随 EXL3_RELAY_CACHE=1 自动启用 TabbyAPI F3 256-tok 系统提示词页边界对齐；v0.3.6 默认启用层优先多块预填、并发公平调度与 EXL3_RAM_HEADROOM_MIB 物理内存守门；旗舰档推荐 split=165 + EXL3_MOE_DECODE_BOOST_SLOTS=16。
+# v0.3.5～v0.3.7 全档默认开启 EXL3_ASYNC_THREAD=1（Windows WDDM 混合异步预填与取消清理卸载），
+# 随 EXL3_RELAY_CACHE=1 自动启用 TabbyAPI F3 256-tok 系统提示词页边界对齐；v0.3.7 默认启用层优先多块预填、并发公平调度、EXL3_RAM_HEADROOM_MIB 物理内存守门、ParametricSAM、R5 末条消息 GDN 检查点、R6 缩池与 M<=16 Split-K EXL3 GEMM 自动调优；高速锁页档在 PCIe 4.0 x16 下推荐 EXL3_MOE_PROMOTE_MAX_BUDGET=16，旗舰档推荐 split=165 + EXL3_MOE_DECODE_BOOST_SLOTS=16。
 #
-# llama-swap configuration for local Qwen4-35B-N20B-A3B Uncensored (EXL3)
+# llama-swap configuration for local Qwen4-35B-N20B-A3B Unbound v1.4 (EXL3)
 # Default state on startup: NO model loaded (0 MB VRAM, 0 MB model RAM)
 # On-demand auto-load when requested + auto-unload after 10 minutes idle (ttl: 600)
 # Graceful stop saves ExLlamaV3 hot expert_stats profile before killing process tree
@@ -26,12 +26,13 @@ performance:
 
 models:
   "qwen4-256k":
-    name: "Qwen4-35B Uncensored (256K + 原生MTP + 懒加载识图)"
-    description: "主力中文思考档：显存瘦身+M7-2 FP8残差(余~2.5G) + Vision按需0MiB懒加载 + 256K懒扩容/软页帽384 + 弹性16K巨块预填(含缓冲归还7.57x加速) + BOOST-13批换槽避让CPU窗 + BOOST-03弹性解码增益热槽 + CPU三合一(VNNI_PAIR/PREFETCH/JOIN) + M5-2 GDN K=8 INT8 + M5-3 RelayCaching + Win32无缓冲直读 + 自适应2-Hit动态换槽 + 短追问CPU直通 + C++ 4-way TinyLFU PLE缓存 + 原生6-bit MTP + 512M零锁页KVMem/SSD + split=180"
+    name: "Qwen4-35B Unbound v1.4 (256K + 原生MTP + 懒加载识图)"
+    description: "主力中文思考档：显存瘦身+M7-2 FP8残差(余~2.5G) + Vision按需0MiB懒加载 + 256K懒扩容/软页帽384 + 弹性16K巨块预填(含缓冲归还7.57x加速) + BOOST-13批换槽避让CPU窗 + PCIe4.0换槽预算16 + BOOST-03弹性解码增益热槽 + CPU三合一(VNNI_PAIR/PREFETCH/JOIN) + M5-2 GDN K=8 INT8 + M5-3 RelayCaching + R5末条消息GDN检查点 + Win32无缓冲直读 + 自适应2-Hit动态换槽 + 短追问CPU直通 + C++ 4-way TinyLFU PLE缓存 + 原生6-bit MTP + 512M零锁页KVMem/SSD + split=180"
     aliases:
+      - "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
       - "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
       - "qwen4"
-    useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
+    useModelName: "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -55,6 +56,7 @@ models:
       - "EXL3_MOE_CPU_PROMOTE=2"
       - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
+      - "EXL3_MOE_PROMOTE_MAX_BUDGET=16"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
       - "EXL3_MOE_CPU_VNNI_PAIR=1"
@@ -121,9 +123,9 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash":
-    name: "Qwen4-35B Uncensored (256K + DFlash2-V3 旗舰原精档)"
-    description: "全精 4.22bpw 旗舰极速档 v0.3.6 (91基座+BOOST-03弹性+16席热槽至最高107席/BurstEdit破230 T/s/64K弹性预填+16%～+17%/并发混合批max ITL压降44x)：层优先多块预填EXL3_PREFILL_LAYER_MAJOR + 裸DXGI护栏 + 32GB HostRamGuard + 并发公平调度 + 4K/16K混合GDN阶梯 + AVX-VNNI 8行零溢出/P-E双门铃 + 1-Barrier路由与dp4a零溢出 + NS-04打包QSA + F3 256-tok页对齐RelayCaching + EXL3_ASYNC_THREAD=1 + DFlash2-CN-V3 + S2释放~10G Commit + Vision按需批量懒加载 + split=165"
-    useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
+    name: "Qwen4-35B Unbound v1.4 (256K + DFlash2-V3 旗舰原精档)"
+    description: "全精 4.22bpw 旗舰极速档 v0.3.7 (91基座+BOOST-03弹性+16席热槽至最高107席 / 代码140+ T/s / 中文100+ T/s / 16K预填3230+ T/s)：M<=16确定性Split-K EXL3 GEMM + 干净L2自动调优 + Triton宽行QSA + #852动态QSA score缓冲 + ParametricSAM + R5末条消息GDN检查点 + PCIe4.0换槽预算16 + 层优先多块预填EXL3_PREFILL_LAYER_MAJOR + 裸DXGI护栏 + 32GB HostRamGuard + 并发公平调度 + F3 256-tok页对齐RelayCaching + EXL3_ASYNC_THREAD=1 + DFlash2-CN-V3 + S2释放~10G Commit + Vision按需批量懒加载 + split=165"
+    useModelName: "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -147,6 +149,7 @@ models:
       - "EXL3_MOE_CPU_PROMOTE=2"
       - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
+      - "EXL3_MOE_PROMOTE_MAX_BUDGET=16"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
       - "EXL3_MOE_CPU_VNNI_PAIR=1"
@@ -235,11 +238,11 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash-512k":
-    name: "Qwen4-35B Uncensored (512K 超长文档 + DFlash2-V3 + 弹性16K预填)"
-    description: "512K 超长上下文专档（适配公开 4.22bpw 主模型，4,4 旋转量化 KV 512K 全满仅 2.81G 锁页）：DFlash2-CN-V3 + 65K 4-bit 无损草稿提案头 + BOOST-13批换槽 + NS-07异步前瞻起草 + BOOST-03弹性解码热槽 + CPU 三合一 + >=48K 冷预填自动借出 2.5G 热专家显存触发 16K 巨块 + M5-1/M5-2 INT8 + 全量 FP16 QSA 预反量化，预填结束缓冲归还收回进 DFlash2 解码；短对话零触发零开销 + M5-3 RelayCaching + Win32 无缓冲直读 + 自适应换槽 + split=172"
+    name: "Qwen4-35B Unbound v1.4 (512K 超长文档 + DFlash2-V3 + 弹性16K预填)"
+    description: "512K 超长上下文专档（适配公开 4.22bpw 主模型，4,4 旋转量化 KV 512K 全满仅 2.81G 锁页）：DFlash2-CN-V3 + 65K 4-bit 无损草稿提案头 + BOOST-13批换槽 + PCIe4.0换槽预算16 + NS-07异步前瞻起草 + BOOST-03弹性解码热槽 + CPU 三合一 + >=48K 冷预填自动借出 2.5G 热专家显存触发 16K 巨块 + M5-1/M5-2 INT8 + 全量 FP16 QSA 预反量化，预填结束缓冲归还收回进 DFlash2 解码；短对话零触发零开销 + M5-3 RelayCaching + R5末条消息GDN检查点 + Win32 无缓冲直读 + 自适应换槽 + split=172"
     aliases:
       - "qwen4-512k"
-    useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
+    useModelName: "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -263,6 +266,7 @@ models:
       - "EXL3_MOE_CPU_PROMOTE=2"
       - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
+      - "EXL3_MOE_PROMOTE_MAX_BUDGET=16"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
       - "EXL3_MOE_CPU_VNNI_PAIR=1"
@@ -350,9 +354,9 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash-lite":
-    name: "Qwen4-35B Uncensored (256K + DFlash2-V3 省内存极速档)"
-    description: "省内存极速代码/Agent思考档(余~2.1G显存/仅~10.6G内存)：DFlash2-CN-V3 + 65K 4-bit无损草稿提案头 + BOOST-13批换槽 + NS-07异步前瞻起草 + CPU三合一 + 3-Tier锁页6G+ColdPool K_e(24槽) + M7-2 FP8残差 + 弹性16K预填(含缓冲归还) + M5-2/M5-3 + Win32无缓冲直读 + 自适应2-Hit换槽 + 短追问CPU直通 + Vision按需懒加载 + DFlash2单图CUDA Graph + Repo/Session SAM + split=172"
-    useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
+    name: "Qwen4-35B Unbound v1.4 (256K + DFlash2-V3 省内存极速档)"
+    description: "省内存极速代码/Agent思考档(余~2.1G显存/仅~10.6G内存)：DFlash2-CN-V3 + 65K 4-bit无损草稿提案头 + BOOST-13批换槽 + PCIe4.0换槽预算16 + NS-07异步前瞻起草 + CPU三合一 + 3-Tier锁页6G+ColdPool K_e(24槽) + M7-2 FP8残差 + 弹性16K预填(含缓冲归还) + M5-2/M5-3 + R5末条消息GDN检查点 + Win32无缓冲直读 + 自适应2-Hit换槽 + 短追问CPU直通 + Vision按需懒加载 + DFlash2单图CUDA Graph + Repo/Session SAM + split=172"
+    useModelName: "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -377,6 +381,7 @@ models:
       - "EXL3_MOE_CPU_PROMOTE=2"
       - "EXL3_MOE_PROMOTE_STAGGER=0"
       - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
+      - "EXL3_MOE_PROMOTE_MAX_BUDGET=16"
       - "EXL3_MOE_STREAM_MIN_ROWS=96"
       - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
       - "EXL3_MOE_CPU_VNNI_PAIR=1"
@@ -460,9 +465,9 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-lite":
-    name: "Qwen4-35B Uncensored (128K 极轻省内存 + ColdPool + MTP + 识图)"
+    name: "Qwen4-35B Unbound v1.4 (128K 极轻省内存 + ColdPool + MTP + 识图)"
     description: "极轻省内存日常档：128K 按需懒内存 KV、6,4 KV、原生 6-bit MTP + hybrid=12 + 识图(自动微弹性) + M7-2 FP8 + M5-2/M5-3 + Win32无缓冲直读 + 自适应换槽 + ColdPool v2（2G/32槽，进程内存仅 ~7 GiB）+ Raw 弹性显存垫层"
-    useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
+    useModelName: "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -542,9 +547,9 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-eco":
-    name: "Qwen4-35B Uncensored (128K 双省游戏共存 · ~6.5G显存/~7.8G内存)"
+    name: "Qwen4-35B Unbound v1.4 (128K 双省游戏共存 · ~6.5G显存/~7.8G内存)"
     description: "游戏/绘图多开共存档：128K 按需懒内存 KV、6,4 KV、仅 16 热专家/层驻留显存（空出 ~5.5G 显存）+ M7-2 FP8 + M5-2/M5-3 + Win32无缓冲直读 + ColdPool v2（2G/32槽）+ EXL3 5.0bpw DFlash2 + DSpark + SwiftSpec + 按需识图，约 10s 秒开，仍稳跑 ~33-40 T/s"
-    useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
+    useModelName: "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -637,9 +642,9 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-mini":
-    name: "Qwen4-35B Uncensored (128K 双料极省 · ~5.6G显存/~5.5G内存)"
+    name: "Qwen4-35B Unbound v1.4 (128K 双料极省 · ~5.6G显存/~5.5G内存)"
     description: "显存与内存同步压到最低的极限共存档：128K 按需懒内存 KV、4,4 KV、全 40 层 MoE 零显存卸载（空出 ~6.4G 显存）+ M7-2 FP8 + M5-2/M5-3 + Win32无缓冲直读 + ColdPool v2（1G/16槽）+ EXL3 5.0bpw DFlash2 + DSpark + SwiftSpec + 按需识图，约 10s 秒开"
-    useModelName: "Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8"
+    useModelName: "Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600

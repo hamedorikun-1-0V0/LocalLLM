@@ -1,5 +1,5 @@
 diff --git a/backends/exllamav3/model.py b/backends/exllamav3/model.py
-index 0ffd17c..e23e55a 100644
+index 0ffd17c..6211c63 100644
 --- a/backends/exllamav3/model.py
 +++ b/backends/exllamav3/model.py
 @@ -3,8 +3,10 @@ from collections import OrderedDict
@@ -13,8 +13,11 @@ index 0ffd17c..e23e55a 100644
  import time
  from asyncio import CancelledError
  
-@@ -18,12 +20,14 @@ from typing import (
+@@ -16,14 +18,17 @@ from typing import (
+     Dict,
+     List,
      Optional,
++    Tuple,
  )
  from exllamav3.constants import PAGE_SIZE
 +from exllamav3.model.lora import LoRA
@@ -28,7 +31,17 @@ index 0ffd17c..e23e55a 100644
      Model,
      Tokenizer,
  )
-@@ -146,6 +150,18 @@ class JobPhases:
+@@ -84,6 +89,9 @@ from endpoints.OAI.utils.tools import (
+ # An entry holds the prompt text and its ids (8 bytes per token), so the cache
+ # tops out around 100 MB with twenty 500k-token prompts
+ ENCODE_CACHE_ENTRIES = 20
++# Offload tokenizer.encode() to a worker thread above this character count so
++# long prompts do not stall the FastAPI event loop (Rust tokenizers release the GIL).
++ENCODE_THREAD_THRESHOLD_CHARS = 8192
+ 
+ 
+ def _merge_stream_results(results: List[dict]) -> dict:
+@@ -146,6 +154,18 @@ class JobPhases:
          )
  
  
@@ -47,7 +60,7 @@ index 0ffd17c..e23e55a 100644
  def reasoning_tag_conflicts(end_tag: Optional[str], strings: list) -> List[str]:
      """
      Stop strings and banned strings that contain the end-of-reasoning tag.
-@@ -179,6 +195,15 @@ def engine_supports_sparse_kv_sysmem() -> bool:
+@@ -179,6 +199,15 @@ def engine_supports_sparse_kv_sysmem() -> bool:
      return "sysmem_num_layers" in inspect.signature(Cache.__init__).parameters
  
  
@@ -63,7 +76,7 @@ index 0ffd17c..e23e55a 100644
  def disk_cache_kwargs(memory_config) -> dict:
      """
      The generator arguments for the persistent disk cache tier configured
-@@ -287,6 +312,7 @@ class ExllamaV3Container:
+@@ -287,6 +316,7 @@ class ExllamaV3Container:
      draft_config: Optional[Config] = None
      generator: Optional[AsyncGenerator] = None
      vision_model: Optional[Model] = None
@@ -71,15 +84,17 @@ index 0ffd17c..e23e55a 100644
  
      # Class-specific vars
      gpu_split: Optional[List[float]] = None
-@@ -324,6 +350,7 @@ class ExllamaV3Container:
+@@ -324,6 +354,9 @@ class ExllamaV3Container:
          # would be a single object shared by every container.
          self.active_job_ids = {}
          self.job_phases = {}
 +        self.loras = []
++        self.initial_loras = []
++        self.lora_dir = None
          self.load_lock = asyncio.Lock()
          self.load_condition = asyncio.Condition()
          self.autosplit_reserve = [96 / 1024]
-@@ -437,14 +464,27 @@ class ExllamaV3Container:
+@@ -437,14 +470,27 @@ class ExllamaV3Container:
  
          # Prepare vision model if requested in config
          self.vision_model = None
@@ -108,57 +123,170 @@ index 0ffd17c..e23e55a 100644
                  image_embedding_cache.configure(config.memory.sysmem_multimodal_cache)
              else:
                  xlogger.warning(
-@@ -1247,20 +1287,101 @@ class ExllamaV3Container:
+@@ -740,6 +786,12 @@ class ExllamaV3Container:
+         # Warm up kernels and graphs after loading, sized from the settings above
+         self.warmup_enabled = unwrap(kwargs.get("warmup"), False)
+ 
++        # Optional LoRAs to attach once weights are loaded, before warmup and
++        # generator creation
++        self.initial_loras = list(unwrap(kwargs.get("loras"), []))
++        lora_dir = kwargs.get("lora_dir")
++        self.lora_dir = pathlib.Path(lora_dir) if lora_dir else pathlib.Path(config.lora.lora_dir)
++
+         # Template setup
+         self.prompt_template = await find_prompt_template(
+             kwargs.get("prompt_template"), model_directory
+@@ -1240,27 +1292,173 @@ class ExllamaV3Container:
+                 "Immediately terminating all jobs. Clients will have their requests cancelled.\n"
+             )
+ 
+-            for job in self.active_job_ids.values():
++            for job in list(self.active_job_ids.values()):
+                 if job:
+                     await job.cancel()
+ 
          while len(self.active_job_ids) > 0:
              await asyncio.sleep(0.01)
  
 -    # TODO: Wire up exllamav3's LoRA support once the API surface for it is decided
++    @staticmethod
++    def _resolve_lora_path(lora_directory: pathlib.Path, name: str) -> Optional[pathlib.Path]:
++        """
++        Resolve a LoRA folder name relative to lora_directory, rejecting
++        absolute paths or '..' segments that escape the directory.
++        """
++
++        if not isinstance(name, str) or not name.strip():
++            return None
++        if pathlib.Path(name).is_absolute():
++            return None
++
++        root = pathlib.Path(os.path.abspath(os.path.normpath(lora_directory)))
++        candidate = pathlib.Path(os.path.abspath(os.path.normpath(root / name)))
++        if candidate == root or not candidate.is_relative_to(root):
++            return None
++
++        return candidate
++
++    def _check_lora_compatibility(self) -> Optional[str]:
++        """Return an error reason if this container cannot load LoRAs, else None."""
++
++        if self.use_tp:
++            return (
++                "LoRAs can't be loaded with tensor parallelism: ExLlamaV3 doesn't apply "
++                "them to tensor-parallel sliced layers, so they would have no effect."
++            )
++
++        if self.disk_cache_kwargs:
++            return (
++                "LoRAs can't be loaded with the disk cache enabled: its fingerprint doesn't "
++                "cover runtime adapters, so base model and adapter K/V pages would be mixed. "
++                "Unset disk_cache_dir to use LoRAs."
++            )
++
++        return None
++
++    async def _attach_loras(
++        self, lora_directory: pathlib.Path, loras: List[dict]
++    ) -> Tuple[List[str], List[str]]:
++        """
++        Attach each LoRA in `loras` onto self.model. Caller must hold load_lock.
++        """
++
++        success: List[str] = []
++        failure: List[str] = []
++
++        for lora in loras:
++            name = lora.get("name") if isinstance(lora, dict) else getattr(lora, "name", None)
++            if not name:
++                xlogger.warning(
++                    "One of your loras does not have a name. "
++                    "Please check your config.yml! Skipping lora load."
++                )
++                continue
++
++            adapter_path = self._resolve_lora_path(lora_directory, name)
++            if adapter_path is None:
++                xlogger.error(f"Lora path {name!r} escapes the lora directory; skipping.")
++                failure.append(name)
++                continue
++
++            raw_scaling = (
++                lora.get("scaling") if isinstance(lora, dict) else getattr(lora, "scaling", None)
++            )
++            scaling = unwrap(raw_scaling, 1.0)
++            xlogger.info(f"Adding lora: {name} at scaling {scaling}")
++
++            try:
++                # Reads and applies the weights, off the event loop
++                adapter = await asyncio.to_thread(
++                    LoRA.from_directory, self.model, str(adapter_path), scaling
++                )
++            except Exception as exc:
++                xlogger.error(f"Failed to load lora {name}: {exc}")
++                failure.append(name)
++                continue
++
++            if not adapter.target_modules:
++                adapter.unload()
++                xlogger.error(
++                    f"Lora {name} matched no layers of this model. "
++                    "Is it an adapter for a different base model?"
++                )
++                failure.append(name)
++                continue
++
++            self.loras.append(LoadedLora(name=name, scaling=scaling, lora=adapter))
++            success.append(name)
++            xlogger.info(f"Lora successfully added: {name}")
++
++        return success, failure
++
      async def load_loras(self, lora_directory: pathlib.Path, **kwargs) -> Dict[str, List[str]]:
 -        """Stub. LoRAs aren't hooked up to the ExLlamaV3 backend yet."""
 +        """
-+        Loads LoRA adapters onto the model and rebuilds the generator.
++        Atomically replaces active LoRA adapters on the model and rebuilds the generator.
  
 -        xlogger.error("LoRA loading is not hooked up to the ExLlamaV3 backend yet.")
 -        return {
 -            "success": [],
 -            "failure": [lora.get("name", "unknown") for lora in kwargs.get("loras", [])],
 -        }
-+        Waits for running jobs (or cancels them with skip_wait) first. The
-+        adapters are applied in place on the model's layers, so this holds the
-+        load lock until the new generator is ready.
-+
++        Waits for running jobs (or cancels them with skip_wait) first. Existing
++        adapters are unloaded and new ones are applied under a single load_lock
++        acquisition, so no request runs against a half-switched state and the
++        generator (and its prompt cache) is rebuilt at most once.
+ 
+-    def get_loras(self) -> List[Any]:
+-        """Stub. LoRAs aren't hooked up to the ExLlamaV3 backend yet."""
 +        Args:
 +            lora_directory: Directory holding one PEFT adapter folder per lora.
 +            **kwargs: loras (list of dicts with a name and an optional scaling)
 +                and skip_wait.
-+
+ 
+-        return []
 +        Returns:
 +            The names of the loras that loaded and of those that failed.
 +        """
- 
--    def get_loras(self) -> List[Any]:
--        """Stub. LoRAs aren't hooked up to the ExLlamaV3 backend yet."""
++
 +        loras = unwrap(kwargs.get("loras"), [])
-+        names = [lora.get("name") for lora in loras if lora.get("name")]
- 
--        return []
-+        if self.use_tp:
-+            xlogger.error(
-+                "LoRAs can't be loaded with tensor parallelism: ExLlamaV3 doesn't apply "
-+                "them to tensor-parallel sliced layers, so they would have no effect."
++        names = [
++            name
++            for lora in loras
++            if (
++                name := (
++                    lora.get("name") if isinstance(lora, dict) else getattr(lora, "name", None)
++                )
 +            )
++        ]
++
++        incompatible = self._check_lora_compatibility()
++        if incompatible:
++            xlogger.error(incompatible)
 +            return {"success": [], "failure": names}
 +
-+        if self.disk_cache_kwargs:
-+            xlogger.error(
-+                "LoRAs can't be loaded with the disk cache enabled: its fingerprint doesn't "
-+                "cover runtime adapters, so base model and adapter K/V pages would be mixed. "
-+                "Unset disk_cache_dir to use LoRAs."
-+            )
-+            return {"success": [], "failure": names}
-+
-+        success = []
-+        failure = []
++        success: List[str] = []
++        failure: List[str] = []
 +
 +        try:
 +            await self.load_lock.acquire()
@@ -166,44 +294,17 @@ index 0ffd17c..e23e55a 100644
 +            # Wait for existing generation jobs to finish
 +            await self.wait_for_jobs(kwargs.get("skip_wait"))
 +
-+            for lora in loras:
-+                name = lora.get("name")
-+                if not name:
-+                    xlogger.warning(
-+                        "One of your loras does not have a name. "
-+                        "Please check your config.yml! Skipping lora load."
-+                    )
-+                    continue
++            had_loras = bool(self.loras)
++            if had_loras:
++                for loaded in self.loras:
++                    loaded.lora.unload()
++                self.loras = []
 +
-+                scaling = unwrap(lora.get("scaling"), 1.0)
-+                xlogger.info(f"Adding lora: {name} at scaling {scaling}")
-+
-+                try:
-+                    # Reads and applies the weights, off the event loop
-+                    adapter = await asyncio.to_thread(
-+                        LoRA.from_directory, self.model, str(lora_directory / name), scaling
-+                    )
-+                except Exception as exc:
-+                    xlogger.error(f"Failed to load lora {name}: {exc}")
-+                    failure.append(name)
-+                    continue
-+
-+                if not adapter.target_modules:
-+                    adapter.unload()
-+                    xlogger.error(
-+                        f"Lora {name} matched no layers of this model. "
-+                        "Is it an adapter for a different base model?"
-+                    )
-+                    failure.append(name)
-+                    continue
-+
-+                self.loras.append(LoadedLora(name=name, scaling=scaling, lora=adapter))
-+                success.append(name)
-+                xlogger.info(f"Lora successfully added: {name}")
++            success, failure = await self._attach_loras(lora_directory, loras)
 +
 +            # The weights changed under the prompt cache: its pages and recurrent
 +            # checkpoints would be reused for prompts they no longer match
-+            if success:
++            if success or had_loras:
 +                await self.create_generator(lock_held=True)
 +        finally:
 +            self.load_lock.release()
@@ -220,7 +321,25 @@ index 0ffd17c..e23e55a 100644
  
      async def load_gen(self, progress_callback=None, **kwargs):
          """
-@@ -1379,11 +1500,42 @@ class ExllamaV3Container:
+@@ -1285,6 +1483,17 @@ class ExllamaV3Container:
+             async for value in iterate_in_threadpool(generator):
+                 yield value
+ 
++            # Attach startup / per-load LoRAs before warmup and generator creation
++            # so warmup captures the adapted graphs and the generator is built once
++            initial_loras = getattr(self, "initial_loras", None)
++            if initial_loras:
++                incompatible = self._check_lora_compatibility()
++                if incompatible:
++                    xlogger.error(incompatible)
++                else:
++                    lora_dir = getattr(self, "lora_dir", None) or pathlib.Path(config.lora.lora_dir)
++                    await self._attach_loras(lora_dir.resolve(), initial_loras)
++
+             # Warm up before the generator attaches to the cache: the passes
+             # write into its leading pages and borrow recurrent-state slots
+             if self.warmup_enabled:
+@@ -1379,11 +1588,42 @@ class ExllamaV3Container:
          else:
              xlogger.info(f"Warmup finished in {elapsed:.1f} s")
  
@@ -264,7 +383,7 @@ index 0ffd17c..e23e55a 100644
              for value in self.vision_model.load_gen(
                  reserve_per_device=None if self.gpu_split else self.autosplit_reserve,
                  use_per_device=self.gpu_split or None,
-@@ -1391,6 +1543,7 @@ class ExllamaV3Container:
+@@ -1391,6 +1631,7 @@ class ExllamaV3Container:
              ):
                  if value:
                      yield value
@@ -272,7 +391,7 @@ index 0ffd17c..e23e55a 100644
  
          if self.draft_loads_separately:
              for value in self.draft_model.load_gen(
-@@ -1437,7 +1590,7 @@ class ExllamaV3Container:
+@@ -1437,7 +1678,7 @@ class ExllamaV3Container:
              if value:
                  yield value
  
@@ -281,7 +400,7 @@ index 0ffd17c..e23e55a 100644
          """
          Create and save a Exllama generator class.
  
-@@ -1446,15 +1599,21 @@ class ExllamaV3Container:
+@@ -1446,15 +1687,21 @@ class ExllamaV3Container:
          replacement is constructed. close() is what actually frees the old
          generator's host-side caches: the failed jobs and their tracebacks keep
          the object itself reachable for a while, so the collection is best-effort.
@@ -306,7 +425,7 @@ index 0ffd17c..e23e55a 100644
  
                  # Retire the previous generator before replacing it. Cancelling the
                  # jobs alone leaves its iteration task alive, parked on an emptied
-@@ -1541,8 +1700,9 @@ class ExllamaV3Container:
+@@ -1541,8 +1788,9 @@ class ExllamaV3Container:
                  )
          finally:
              # This means the generator is being recreated
@@ -318,7 +437,7 @@ index 0ffd17c..e23e55a 100644
                  self.load_lock.release()
  
                  async with self.load_condition:
-@@ -1557,9 +1717,31 @@ class ExllamaV3Container:
+@@ -1557,9 +1805,31 @@ class ExllamaV3Container:
              **kwargs: Additional unloading options (e.g., shutdown).
          """
  
@@ -352,7 +471,7 @@ index 0ffd17c..e23e55a 100644
              return
  
          # Used when shutting down the server
-@@ -1583,6 +1765,7 @@ class ExllamaV3Container:
+@@ -1583,6 +1853,7 @@ class ExllamaV3Container:
                  self.generator = None
  
              self.model.unload()
@@ -360,7 +479,7 @@ index 0ffd17c..e23e55a 100644
              self.model = None
              self.config = None
              self.cache = None
-@@ -1594,8 +1777,10 @@ class ExllamaV3Container:
+@@ -1594,8 +1865,10 @@ class ExllamaV3Container:
                  self.draft_config = None
                  self.draft_cache = None
  
@@ -373,7 +492,89 @@ index 0ffd17c..e23e55a 100644
                  self.vision_model = None
  
              gc.collect()
-@@ -1841,6 +2026,7 @@ class ExllamaV3Container:
+@@ -1670,6 +1943,49 @@ class ExllamaV3Container:
+             cache.popitem(last=False)
+         return ids
+ 
++    async def encode_prompt_async(
++        self,
++        text: str,
++        add_bos: bool,
++        encode_special_tokens: bool = True,
++        embeddings: Optional[list] = None,
++    ) -> torch.Tensor:
++        """
++        Async counterpart to encode_prompt(). Cache hits and short prompts run
++        inline; cache misses for long text prompts run on a worker thread so
++        Rust tokenization (which releases the GIL) does not stall the event loop.
++        """
++
++        if embeddings or len(text) < ENCODE_THREAD_THRESHOLD_CHARS:
++            return self.encode_prompt(
++                text,
++                add_bos=add_bos,
++                encode_special_tokens=encode_special_tokens,
++                embeddings=embeddings,
++            )
++
++        cache = getattr(self, "encode_cache", None)
++        if cache is None:
++            cache = self.encode_cache = OrderedDict()
++
++        key = (text, bool(add_bos), bool(encode_special_tokens))
++        ids = cache.get(key)
++        if ids is not None:
++            cache.move_to_end(key)
++            return ids
++
++        ids = await asyncio.to_thread(
++            self.tokenizer.encode,
++            text,
++            add_bos=add_bos,
++            encode_special_tokens=encode_special_tokens,
++            embeddings=[],
++        )
++        cache[key] = ids
++        while len(cache) > ENCODE_CACHE_ENTRIES:
++            cache.popitem(last=False)
++        return ids
++
+     def encode_tokens(self, text: str, **kwargs) -> List[int]:
+         """
+         Encodes a string of text into a list of token IDs.
+@@ -1763,6 +2079,31 @@ class ExllamaV3Container:
+             self.generator.generator.max_draft_tokens,
+         )
+ 
++    async def validate_context_length_async(
++        self,
++        prompt: str,
++        params: BaseSamplerRequest,
++        mm_embeddings: Optional[MultimodalEmbeddingWrapper] = None,
++    ):
++        add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
++        ids = await self.encode_prompt_async(
++            prompt,
++            add_bos=add_bos_token and self.bos_token_id is not None,
++            embeddings=mm_embeddings.content if mm_embeddings else [],
++        )
++        context_len = ids.numel()
++        if context_len == 0:
++            raise EmptyPromptError(
++                "The prompt is empty, and this model doesn't start with a BOS token, "
++                "so there is nothing to generate from."
++            )
++        validate_context_requirements(
++            context_len,
++            self.max_seq_len,
++            self.cache.max_num_tokens,
++            self.generator.generator.max_draft_tokens,
++        )
++
+     async def generate(
+         self,
+         request_id: str,
+@@ -1841,6 +2182,7 @@ class ExllamaV3Container:
          channel_parser=None,
          label: Optional[str] = None,
          return_logits: bool = False,
@@ -381,7 +582,7 @@ index 0ffd17c..e23e55a 100644
      ) -> AsyncIterator[Dict[str, Any]]:
          """
          Generates a response iteratively (streaming) for a given prompt.
-@@ -1895,6 +2081,7 @@ class ExllamaV3Container:
+@@ -1895,6 +2237,7 @@ class ExllamaV3Container:
                  channel_parser=channel_parser,
                  label=label,
                  return_logits=return_logits,
@@ -389,7 +590,57 @@ index 0ffd17c..e23e55a 100644
              ):
                  yield generation_chunk
          finally:
-@@ -2480,6 +2667,27 @@ class ExllamaV3Container:
+@@ -1988,7 +2331,7 @@ class ExllamaV3Container:
+             raise RuntimeError("Model is being unloaded. Cannot process new generation requests.")
+ 
+         add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
+-        input_ids = self.encode_prompt(
++        input_ids = await self.encode_prompt_async(
+             prompt,
+             add_bos=add_bos_token and self.bos_token_id is not None,
+             encode_special_tokens=True,
+@@ -2001,6 +2344,31 @@ class ExllamaV3Container:
+             self.cache.max_num_tokens,
+             self.generator.generator.max_draft_tokens,
+         )
++
++    async def validate_context_length_async(
++        self,
++        prompt: str,
++        params: BaseSamplerRequest,
++        mm_embeddings: Optional[MultimodalEmbeddingWrapper] = None,
++    ):
++        add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
++        ids = await self.encode_prompt_async(
++            prompt,
++            add_bos=add_bos_token and self.bos_token_id is not None,
++            embeddings=mm_embeddings.content if mm_embeddings else [],
++        )
++        context_len = ids.numel()
++        if context_len == 0:
++            raise EmptyPromptError(
++                "The prompt is empty, and this model doesn't start with a BOS token, "
++                "so there is nothing to generate from."
++            )
++        validate_context_requirements(
++            context_len,
++            self.max_seq_len,
++            self.cache.max_num_tokens,
++            self.generator.generator.max_draft_tokens,
++        )
+         room = self.max_seq_len - context_len - 1
+         if room < 1:
+             raise ContextLengthExceededError(
+@@ -2365,7 +2733,7 @@ class ExllamaV3Container:
+ 
+         # Prompt
+         prompt_tokens = result.get("prompt_tokens")
+-        cached_tokens = round(result.get("cached_tokens"), 2)
++        cached_tokens = int(result.get("cached_tokens") or 0)
+         prompt_time = round(result.get("time_prefill"), 2)
+         prompt_ts = (
+             "Indeterminate"
+@@ -2480,6 +2848,27 @@ class ExllamaV3Container:
              or self.generator.error is not None
          )
  
@@ -417,7 +668,7 @@ index 0ffd17c..e23e55a 100644
      async def _recover_from_generation_error(self, ex: Exception, job):
          """
          Handle an exception raised while consuming a job. Recreating the generator cancels
-@@ -2491,6 +2699,36 @@ class ExllamaV3Container:
+@@ -2491,6 +2880,36 @@ class ExllamaV3Container:
          """
  
          if self._generator_latched():
@@ -454,7 +705,7 @@ index 0ffd17c..e23e55a 100644
              # Every request in flight at the latch gets the same error and
              # lands here; one recreation serves them all
              pending = getattr(self, "recreate_task", None)
-@@ -2529,6 +2767,7 @@ class ExllamaV3Container:
+@@ -2529,6 +2948,7 @@ class ExllamaV3Container:
          channel_parser=None,
          label: Optional[str] = None,
          return_logits: bool = False,
@@ -462,7 +713,16 @@ index 0ffd17c..e23e55a 100644
      ):
          """
          Create generator function for prompt completion.
-@@ -2586,15 +2825,18 @@ class ExllamaV3Container:
+@@ -2569,7 +2989,7 @@ class ExllamaV3Container:
+         # ) and gen_settings.token_repetition_range == -1
+ 
+         prompts = [prompt]
+-        stop_conditions = params.stop
++        stop_conditions = list(params.stop)
+         add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
+         add_bos_token = add_bos_token and self.bos_token_id is not None
+         grammar_handler = ExLlamaV3Grammar()
+@@ -2586,15 +3006,18 @@ class ExllamaV3Container:
          stop_conditions += self.config.eos_token_id_list
          stop_conditions = list(set(stop_conditions))
  
@@ -479,18 +739,50 @@ index 0ffd17c..e23e55a 100644
 +            input_ids = [prompt_ids]
 +        else:
 +            input_ids = [
-+                self.encode_prompt(
-+                    prompt,
++                await self.encode_prompt_async(
++                    p,
 +                    add_bos=add_bos_token,
 +                    encode_special_tokens=True,
 +                    embeddings=mm_embeddings_content,
 +                )
-+                for prompt in prompts
++                for p in prompts
 +            ]
  
          # The first index will always be the positive prompt
          context_len = input_ids[0].size(dim=-1)
-@@ -2759,7 +3001,11 @@ class ExllamaV3Container:
+@@ -2615,6 +3038,31 @@ class ExllamaV3Container:
+             self.generator.generator.max_draft_tokens,
+         )
+ 
++    async def validate_context_length_async(
++        self,
++        prompt: str,
++        params: BaseSamplerRequest,
++        mm_embeddings: Optional[MultimodalEmbeddingWrapper] = None,
++    ):
++        add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
++        ids = await self.encode_prompt_async(
++            prompt,
++            add_bos=add_bos_token and self.bos_token_id is not None,
++            embeddings=mm_embeddings.content if mm_embeddings else [],
++        )
++        context_len = ids.numel()
++        if context_len == 0:
++            raise EmptyPromptError(
++                "The prompt is empty, and this model doesn't start with a BOS token, "
++                "so there is nothing to generate from."
++            )
++        validate_context_requirements(
++            context_len,
++            self.max_seq_len,
++            self.cache.max_num_tokens,
++            self.generator.generator.max_draft_tokens,
++        )
++
+         # Log prompt to console. Add the BOS token if specified
+         log_prompt(
+             f"{self.tokenizer.bos_token if add_bos_token else ''}{prompt}",
+@@ -2759,7 +3207,11 @@ class ExllamaV3Container:
                  return_logits=return_logits,
                  max_rq_tokens=max_rq_tokens,
                  stop_on_loop=bool(params.loop_detect),
@@ -839,6 +1131,60 @@ index c2cd150..0f65e18 100644
 +
  def clear_image_embedding_cache():
      image_embedding_cache.clear()
+diff --git a/common/model.py b/common/model.py
+index 3609807..5703800 100644
+--- a/common/model.py
++++ b/common/model.py
+@@ -376,16 +376,13 @@ async def load_model(model_path: pathlib.Path, **kwargs):
+ 
+ 
+ async def load_loras(lora_dir, **kwargs):
+-    """Wrapper to load loras."""
+-    if len(container.get_loras()) > 0:
+-        await unload_loras()
+-
++    """Wrapper to atomically replace active LoRAs."""
+     return await container.load_loras(lora_dir, **kwargs)
+ 
+ 
+-async def unload_loras():
+-    """Wrapper to unload loras"""
+-    await container.unload(loras_only=True)
++async def unload_loras(**kwargs):
++    """Wrapper to unload active LoRAs."""
++    await container.unload(loras_only=True, **kwargs)
+ 
+ 
+ async def load_embedding_model(model_path: pathlib.Path, **kwargs):
+@@ -481,3 +478,28 @@ def check_context_length(
+     except EmptyPromptError as exc:
+         error_message = handle_request_error(str(exc), exc_info=False).error.message
+         raise HTTPException(400, error_message) from exc
++
++
++async def check_context_length_async(
++    prompts: str | list[str],
++    params: BaseSamplerRequest,
++    mm_embeddings: Optional[MultimodalEmbeddingWrapper] = None,
++):
++    """Async counterpart to check_context_length(), offloading long prompt encoding."""
++
++    if isinstance(prompts, str):
++        prompts = [prompts]
++
++    validate_async = getattr(container, "validate_context_length_async", None)
++    try:
++        for prompt in prompts:
++            if validate_async is not None:
++                await validate_async(prompt, params, mm_embeddings)
++            else:
++                container.validate_context_length(prompt, params, mm_embeddings)
++    except ContextLengthExceededError as exc:
++        error_message = handle_request_error(str(exc), exc_info=False).error.message
++        raise ContextLengthHTTPException(error_message) from exc
++    except EmptyPromptError as exc:
++        error_message = handle_request_error(str(exc), exc_info=False).error.message
++        raise HTTPException(400, error_message) from exc
 diff --git a/common/multimodal.py b/common/multimodal.py
 index 1554471..39bf92c 100644
 --- a/common/multimodal.py
@@ -927,21 +1273,117 @@ index 734dbed..0a63dca 100644
          self.prefill_tokens = max(self.prefill_tokens, progress)
          self._changed()
  
+diff --git a/common/templating.py b/common/templating.py
+index 43ad0a4..b7f9adc 100644
+--- a/common/templating.py
++++ b/common/templating.py
+@@ -16,6 +16,9 @@ from packaging import version
+ 
+ from common.utils import unwrap
+ 
++_JINJA2_VERSION = package_version("jinja2")
++_JINJA2_SUPPORTED = version.parse(_JINJA2_VERSION) >= version.parse("3.1.0")
++
+ 
+ class TemplateLoadError(Exception):
+     """Raised on prompt template load"""
+@@ -83,7 +86,7 @@ def _create_environment() -> ImmutableSandboxedEnvironment:
+     environment = ImmutableSandboxedEnvironment(
+         trim_blocks=True,
+         lstrip_blocks=True,
+-        enable_async=True,
++        enable_async=False,
+         extensions=[loopcontrols, _GenerationTagExtension],
+     )
+     environment.globals["strftime_now"] = _strftime_now
+@@ -106,17 +109,15 @@ class PromptTemplate:
+ 
+     async def render(self, template_vars: dict):
+         """Get a prompt from a template and a list of messages."""
+-        if version.parse(package_version("jinja2")) < version.parse("3.1.0"):
++        if not _JINJA2_SUPPORTED:
+             raise ImportError(
+                 "Parsing these chat completion messages requires jinja2 3.1.0 "
+-                f"or greater. Current version: {package_version('jinja2')}\n"
++                f"or greater. Current version: {_JINJA2_VERSION}\n"
+                 "Please update jinja by running the following command: "
+                 "pip install --upgrade jinja2"
+             )
+ 
+-        rendered_template = await self.template.render_async(**template_vars)
+-
+-        return rendered_template
++        return self.template.render(**template_vars)
+ 
+     def compile(self, template_str: str):
+         """Compiles and stores a jinja2 template"""
 diff --git a/docs/02.-Server-options.md b/docs/02.-Server-options.md
-index 20ab175..490d3d2 100644
+index 20ab175..de50899 100644
 --- a/docs/02.-Server-options.md
 +++ b/docs/02.-Server-options.md
 @@ -157,6 +157,8 @@ Note: Sub-block of Mode Options. Same rules apply.
  | name          | String (None)    | Folder name of a lora to load.<br><br>Note: An element of the `loras` key |
  | scaling       | Float (1.0)      | "Weight" to apply the lora on the parent model. For example, applying a lora with 0.9 scaling will lower the amount of application on the parent model.<br><br>Note: An element of the `loras` key |
  
-+Note: ExLlamaV3 loads LoRAs in PEFT format (`adapter_config.json` and `adapter_model.safetensors`), trained on the unquantized base model. Loading or unloading a lora waits for running requests to finish (or cancels them with `skip_queue`) and clears the prompt cache. Loras are not available with `tensor_parallel` or `disk_cache_dir`.
++Note: ExLlamaV3 loads LoRAs in PEFT format (`adapter_config.json` and `adapter_model.safetensors`), trained on the unquantized base model. LoRAs can be attached at model load time (via `config.yml`, `tabby_config.yml`, or `loras` on `POST /v1/model/load`, before warmup and generator creation) or switched at runtime via `/v1/lora/load`, `/v1/lora/unload`, and the `llama-server`-compatible `/lora-adapters` endpoints. Runtime loading or unloading waits for running requests to finish (or cancels them with `skip_queue`) and clears the prompt cache. LoRAs are not available with `tensor_parallel` or `disk_cache_dir`.
 +
  ### Memory Options
  
  | Config Option                  | Type (Default) | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+diff --git a/endpoints/OAI/router.py b/endpoints/OAI/router.py
+index 36ddc2d..4e65a8f 100644
+--- a/endpoints/OAI/router.py
++++ b/endpoints/OAI/router.py
+@@ -109,7 +109,7 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
+     try:
+         disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} completions")
+         await disconnect_handler.poll()
+-        model.check_context_length(prompt, data)
++        await model.check_context_length_async(prompt, data)
+ 
+         if data.stream and not config.developer.disable_request_streaming:
+             return EventSourceResponse(
+@@ -140,7 +140,7 @@ async def continuations_request(
+     """
+ 
+     await check_model_container()
+-    model.check_context_length(data.prompt, data)
++    await model.check_context_length_async(data.prompt, data)
+ 
+     try:
+         disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} continuations")
+@@ -197,7 +197,7 @@ async def chat_completion_request(
+         await disconnect_handler.poll()
+ 
+         if data.stream and not config.developer.disable_request_streaming:
+-            model.check_context_length(prompt, data, mm_embeddings)
++            await model.check_context_length_async(prompt, data, mm_embeddings)
+             return EventSourceResponse(
+                 stream_generate_chat_completion(
+                     prompt, mm_embeddings, data, request, model_path, disconnect_handler
+diff --git a/endpoints/OAI/types/tools.py b/endpoints/OAI/types/tools.py
+index 9a8be4f..c206c5b 100644
+--- a/endpoints/OAI/types/tools.py
++++ b/endpoints/OAI/types/tools.py
+@@ -24,8 +24,8 @@ class Function(BaseModel):
+ class ToolSpec(BaseModel):
+     """Wrapper for an inner tool function."""
+ 
+-    function: Function
+     type: Literal["function"]
++    function: Function
+ 
+ 
+ class Tool(BaseModel):
+@@ -84,5 +84,5 @@ class NamedToolFunction(BaseModel):
+ class NamedToolChoice(BaseModel):
+     """Represents a named tool choice (forces a specific function call)."""
+ 
+-    function: NamedToolFunction
+     type: Literal["function"] = "function"
++    function: NamedToolFunction
 diff --git a/endpoints/OAI/utils/chat_completion.py b/endpoints/OAI/utils/chat_completion.py
-index 2d47e03..d543f6f 100644
+index 2d47e03..01a90fa 100644
 --- a/endpoints/OAI/utils/chat_completion.py
 +++ b/endpoints/OAI/utils/chat_completion.py
 @@ -29,6 +29,15 @@ from common.networking import (
@@ -960,7 +1402,34 @@ index 2d47e03..d543f6f 100644
  from endpoints.OAI.types.chat_completion import (
      REASONING_FIELDS,
      ChatCompletionLogprobs,
-@@ -383,6 +392,21 @@ async def format_messages_with_template(
+@@ -199,7 +208,7 @@ def _compose_response(
+     usl = [get_usage_stats(g) for g in generations]
+     usl = [u for u in usl if u is not None]
+     response = ChatCompletionResponse(
+-        id=f"cmpl-{request_id}",
++        id=f"chatcmpl-{request_id}",
+         choices=choices,
+         model=model_name,
+         usage=(aggregate_usage_stats(usl) if return_usage and usl else None),
+@@ -291,6 +300,8 @@ def _compose_serialize_stream_usage_chunk(
+     last_finish_reason: str,
+     model_name: Optional[str] = None,
+     timings: Optional[Timings] = None,
++    *,
++    eos_reason: Optional[str] = None,
+ ) -> tuple[str, dict]:
+     """
+     Compose a usage chunk to send at the end of a strema
+@@ -303,6 +314,8 @@ def _compose_serialize_stream_usage_chunk(
+         "delta": delta,
+         "finish_reason": last_finish_reason,
+     }
++    if eos_reason:
++        choice["eos_reason"] = eos_reason
+     choices = [choice]
+     data = {
+         "id": f"chatcmpl-{request_id}",
+@@ -383,6 +396,21 @@ async def format_messages_with_template(
      # the image's embedding replaces after rendering
      keep_parts = model.container.inkling
  
@@ -982,7 +1451,7 @@ index 2d47e03..d543f6f 100644
      # Convert all messages to a dictionary representation
      message_dicts: List[dict] = []
      for message in messages:
-@@ -392,7 +416,7 @@ async def format_messages_with_template(
+@@ -392,7 +420,7 @@ async def format_messages_with_template(
                  if content.type == "text":
                      parts.append({"type": "text", "text": content.text or ""})
                  elif content.type == "image_url" and mm_embeddings:
@@ -991,7 +1460,7 @@ index 2d47e03..d543f6f 100644
                      parts.append({"type": "image_url"})
  
              message_dict = message.model_dump(exclude_none=True)
-@@ -407,8 +431,8 @@ async def format_messages_with_template(
+@@ -407,8 +435,8 @@ async def format_messages_with_template(
                  if content.type == "text":
                      concatenated_content += content.text
                  elif content.type == "image_url" and mm_embeddings:
@@ -1002,7 +1471,61 @@ index 2d47e03..d543f6f 100644
  
              # Convert the message content into a concatenated string
              message.content = concatenated_content
-@@ -678,9 +702,16 @@ async def apply_chat_template(data: ChatCompletionRequest):
+@@ -602,13 +630,40 @@ PRESERVE_REASONING_VARS = {
+ }
+ 
+ 
++def _resolve_template_json_schema(data: ChatCompletionRequest) -> Optional[dict]:
++    """
++    Resolve the request's JSON schema (from response_format or top-level
++    json_schema) as a plain schema dict for chat templates that encode
++    structured-output schemas in model settings (e.g. Mistral v15).
++    """
++
++    schema = None
++    if data.response_format is not None:
++        if data.response_format.type in ("json_object", "json"):
++            schema = {"type": "object"}
++        elif data.response_format.type == "json_schema":
++            schema = data.response_format.json_schema
++    if schema is None:
++        schema = data.json_schema
++    if schema is None:
++        return None
++    if isinstance(schema, str):
++        try:
++            schema = json.loads(schema)
++        except (json.JSONDecodeError, ValueError):
++            return None
++    if isinstance(schema, dict) and "schema" in schema and "name" in schema:
++        schema = schema["schema"]
++    return schema if isinstance(schema, dict) else None
++
++
+ def resolve_template_vars(data: ChatCompletionRequest, container) -> dict:
+     """
+     Merge chat template variables from all sources. Priority, lowest to
+     highest: PRESERVE_REASONING_VARS if there's reasoning to preserve, the
+     model's template_vars_default, the request's reasoning object, the
+-    request's flat reasoning_effort/enable_thinking/verbosity fields, the
+-    request's template_vars, then the model's template_vars_force.
++    request's flat reasoning_effort/enable_thinking/verbosity/json_schema
++    fields, the request's template_vars, then the model's template_vars_force.
+     """
+ 
+     request_vars = {}
+@@ -629,6 +684,10 @@ def resolve_template_vars(data: ChatCompletionRequest, container) -> dict:
+     if data.verbosity is not None:
+         request_vars["verbosity"] = data.verbosity
+ 
++    json_schema = _resolve_template_json_schema(data)
++    if json_schema is not None:
++        request_vars["json_schema"] = json_schema
++
+     request_vars.update(data.template_vars)
+ 
+     # With no reasoning to keep, these would only give earlier turns empty
+@@ -678,9 +737,16 @@ async def apply_chat_template(data: ChatCompletionRequest):
  
          continued_message_text = None
          original_final_message = None
@@ -1019,7 +1542,7 @@ index 2d47e03..d543f6f 100644
  
          continues_reasoning = _continued_field(data) == "reasoning_content"
          prompt, mm_embeddings, template_vars = await format_messages_with_template(
-@@ -719,6 +750,9 @@ async def apply_chat_template(data: ChatCompletionRequest):
+@@ -719,6 +785,9 @@ async def apply_chat_template(data: ChatCompletionRequest):
          if bos_token and model.container.hf_model.add_bos_token() and prompt.startswith(bos_token):
              prompt = prompt.removeprefix(bos_token)
  
@@ -1029,7 +1552,7 @@ index 2d47e03..d543f6f 100644
          return prompt, mm_embeddings
  
      except KeyError as exc:
-@@ -823,6 +857,8 @@ async def _chat_stream_collector(
+@@ -823,6 +892,8 @@ async def _chat_stream_collector(
      streaming_mode: bool = True,
      disconnect_handler: DisconnectHandler = None,
      label: Optional[str] = None,
@@ -1038,7 +1561,7 @@ index 2d47e03..d543f6f 100644
  ):
      """
      Starts a request on the backend and collects generations while tracking phase, for a single
-@@ -926,8 +962,9 @@ async def _chat_stream_collector(
+@@ -926,8 +997,9 @@ async def _chat_stream_collector(
      # reasoning (the grammar allows it); the client gets the JSON alone
      strip_content_lead = bool(params.json_schema)
  
@@ -1049,7 +1572,7 @@ index 2d47e03..d543f6f 100644
  
      try:
          new_generation = mc.stream_generate(
-@@ -939,6 +976,7 @@ async def _chat_stream_collector(
+@@ -939,6 +1011,7 @@ async def _chat_stream_collector(
              reasoning_phase=phase_applied,
              channel_parser=channel_parser,
              label=label,
@@ -1057,7 +1580,7 @@ index 2d47e03..d543f6f 100644
          )
          generation = {"index": task_idx}
          async for generation in new_generation:
-@@ -952,6 +990,9 @@ async def _chat_stream_collector(
+@@ -952,6 +1025,9 @@ async def _chat_stream_collector(
  
              text = generation.get("text", "")
              finish_reason = generation.get("finish_reason")
@@ -1067,7 +1590,24 @@ index 2d47e03..d543f6f 100644
  
              events = parser.feed(text) if text else []
              if finish_reason:
-@@ -1045,6 +1086,53 @@ async def _chat_stream_collector(
+@@ -1001,6 +1077,11 @@ async def _chat_stream_collector(
+             if "logprobs_content" in generation and not parser.saw_tag and parser.in_content:
+                 collected_logprobs += generation["logprobs_content"]
+ 
++            # Partial tool deltas can precede a length limit, cancellation or loop.
++            # Only a normal stop should become a tool-call finish.
++            if finish_reason == "stop" and full_tool:
++                generation["finish_reason"] = "tool_calls"
++
+             # Add the output and emit
+             if streaming_mode:
+                 # A chunk can span the end of the reasoning phase (merged
+@@ -1040,11 +1121,57 @@ async def _chat_stream_collector(
+                         generation["delta_tool_calls"] = _parse_tool_calls(
+                             full_tool, tool_format, label, param_types
+                         )
+-                    generation["finish_reason"] = "tool_calls"
+                 await gen_queue.put(generation)
  
              # End
              if finish_reason:
@@ -1121,7 +1661,16 @@ index 2d47e03..d543f6f 100644
                  break
  
          # In non-streaming mode, return everything as a single result
-@@ -1096,6 +1184,17 @@ async def stream_generate_chat_completion(
+@@ -1055,8 +1182,6 @@ async def _chat_stream_collector(
+             generation["reasoning_content"] = full_reasoning
+             generation["content"] = full_content if has_content else None
+             generation["tool_calls"] = _parse_tool_calls(full_tool, tool_format, label, param_types)
+-            if full_tool:
+-                generation["finish_reason"] = "tool_calls"
+             return generation
+ 
+     except Exception as e:
+@@ -1096,6 +1221,17 @@ async def stream_generate_chat_completion(
          # Determine if we're streaming content or reasoning_content to start with
          start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
  
@@ -1139,7 +1688,7 @@ index 2d47e03..d543f6f 100644
          # For aggregating usage
          usage_stats_list = []
  
-@@ -1119,6 +1218,8 @@ async def stream_generate_chat_completion(
+@@ -1119,6 +1255,8 @@ async def stream_generate_chat_completion(
                      streaming_mode=True,
                      disconnect_handler=disconnect_handler,
                      label=_gen_label(request, "chat/completions", data.n, idx, True),
@@ -1148,7 +1697,15 @@ index 2d47e03..d543f6f 100644
                  )
              )
              gen_tasks.append(gen_task)
-@@ -1222,6 +1323,17 @@ async def generate_chat_completion(
+@@ -1164,6 +1302,7 @@ async def stream_generate_chat_completion(
+                             finish_reason,
+                             model_path.name,
+                             timings,
++                            eos_reason=generation.get("eos_reason"),
+                         )
+                         yield usage_chunk
+                         xlogger.debug(
+@@ -1222,6 +1361,17 @@ async def generate_chat_completion(
          # Determine if we're generating content or reasoning_content to start with
          start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
  
@@ -1166,7 +1723,7 @@ index 2d47e03..d543f6f 100644
          # Create a stream collector for each choice
          for idx in range(0, data.n):
              task_gen_params = data.model_copy(deep=True)
-@@ -1238,6 +1350,8 @@ async def generate_chat_completion(
+@@ -1238,6 +1388,8 @@ async def generate_chat_completion(
                      streaming_mode=False,
                      disconnect_handler=disconnect_handler,
                      label=_gen_label(request, "chat/completions", data.n, idx, False),
@@ -1175,6 +1732,228 @@ index 2d47e03..d543f6f 100644
                  )
              )
              gen_tasks.append(gen_task)
+diff --git a/endpoints/OAI/utils/common_.py b/endpoints/OAI/utils/common_.py
+index 81ca7ca..887d75c 100644
+--- a/endpoints/OAI/utils/common_.py
++++ b/endpoints/OAI/utils/common_.py
+@@ -94,25 +94,54 @@ def get_timings(
+     )
+ 
+ 
+-def aggregate_usage_stats(usage_stats_list: list[UsageStats]) -> UsageStats:
++def aggregate_usage_stats(
++    usage_stats_list: list[UsageStats], prompt_groups: list[int] | None = None
++) -> UsageStats:
++    """
++    Combine per generation usage. prompt_groups is parallel to usage_stats_list and
++    names the prompt each entry belongs to, for requests that batch several prompts.
++    """
++
+     if len(usage_stats_list) == 1:
+         return usage_stats_list[0]
+ 
+     usl = usage_stats_list
+-    prompt_tokens = usl[0].prompt_tokens
+-    prompt_time = usl[0].prompt_time
+-    prompt_tokens_per_sec = usl[0].prompt_tokens_per_sec
++    if prompt_groups is None:
++        firsts = [usl[0]]
++    else:
++        # Generations of one prompt share its prompt side stats, so take the first
++        # entry of each distinct prompt
++        seen = {}
++        for group, us in zip(prompt_groups, usl, strict=True):
++            seen.setdefault(group, us)
++        firsts = list(seen.values())
++
++    if len(firsts) == 1:
++        prompt_tokens = firsts[0].prompt_tokens
++        prompt_details = firsts[0].prompt_tokens_details
++        prompt_time = firsts[0].prompt_time
++        prompt_tokens_per_sec = firsts[0].prompt_tokens_per_sec
++    else:
++        prompt_tokens = sum(us.prompt_tokens for us in firsts)
++        cached_tokens = sum(us.prompt_tokens_details.cached_tokens for us in firsts)
++        prompt_details = PromptTokensDetails(cached_tokens=cached_tokens)
++        prompt_time = round(sum(us.prompt_time or 0 for us in firsts), 2)
++        prompt_tokens_per_sec = (
++            round(max(prompt_tokens - cached_tokens, 0) / prompt_time, 2)
++            if prompt_time > 0
++            else "Indeterminate"
++        )
+     completion_tokens = sum(us.completion_tokens for us in usl)
+     completion_time = max(us.completion_time for us in usl)
+     completion_tokens_per_sec = completion_tokens / (completion_time + 1e-20)
+     total_tokens = prompt_tokens + completion_tokens
+     total_time = prompt_time + completion_time
+ 
+-    # n > 1 generations share one prompt, so prompt-side details come from the
+-    # first entry while generation-side counters accumulate
++    # n > 1 generations share one prompt, so without prompt_groups the prompt side
++    # comes from the first entry while generation-side counters accumulate
+     usage_stats = UsageStats(
+         prompt_tokens=prompt_tokens,
+-        prompt_tokens_details=usl[0].prompt_tokens_details,
++        prompt_tokens_details=prompt_details,
+         prompt_time=prompt_time,
+         prompt_tokens_per_sec=prompt_tokens_per_sec,
+         completion_tokens=completion_tokens,
+diff --git a/endpoints/OAI/utils/completion.py b/endpoints/OAI/utils/completion.py
+index 8a52530..3a04778 100644
+--- a/endpoints/OAI/utils/completion.py
++++ b/endpoints/OAI/utils/completion.py
+@@ -65,6 +65,7 @@ def _compose_response(
+     generations: List[dict],
+     model_name: Optional[str],
+     return_usage,
++    n: int = 1,
+ ) -> CompletionResponse:
+     """
+     Compose a completion response from generations collected in non-streaming mode.
+@@ -88,15 +89,22 @@ def _compose_response(
+             )
+         )
+ 
++    usage = None
++    if return_usage:
++        pairs = [
++            (g["index"] // n, us) for g in generations if (us := get_usage_stats(g)) is not None
++        ]
++        if pairs:
++            usage = aggregate_usage_stats(
++                [us for _, us in pairs],
++                [group for group, _ in pairs],
++            )
++
+     response = CompletionResponse(
+         id=f"cmpl-{request_id}",
+         choices=choices,
+         model=model_name,
+-        usage=(
+-            aggregate_usage_stats([get_usage_stats(g) for g in generations])
+-            if return_usage
+-            else None
+-        ),
++        usage=usage,
+         # Timings describe one generation, so several choices report none
+         timings=(get_timings(generations[0]) if len(generations) == 1 else None),
+     )
+@@ -137,14 +145,14 @@ def _compose_serialize_stream_chunk(
+     # Only one choice in a streaming chunk
+     choices = [choice]
+     data = {
+-        "id": f"chatcmpl-{request_id}",
++        "id": f"cmpl-{request_id}",
+         "object": "text_completion",
+         "choices": choices,
+         "created": int(time()),
+     }
+ 
+     if model_name:
+-        data["model_name"] = model_name
++        data["model"] = model_name
+ 
+     # Prefill progress (llama.cpp's return_progress extension), top-level
+     # beside the choices, on an otherwise empty chunk
+@@ -170,6 +178,9 @@ def _compose_serialize_stream_usage_chunk(
+     last_finish_reason: str,
+     model_name: Optional[str] = None,
+     timings: Optional[Timings] = None,
++    *,
++    eos_reason: Optional[str] = None,
++    stop_str: Optional[str] = None,
+ ) -> (str, dict):
+     """
+     Compose a usage chunk to send at the end of a strema
+@@ -181,9 +192,13 @@ def _compose_serialize_stream_usage_chunk(
+         "text": "",
+         "finish_reason": last_finish_reason,
+     }
++    if eos_reason:
++        choice["eos_reason"] = eos_reason
++        if stop_str:
++            choice["stop_str"] = stop_str
+     choices = [choice]
+     data = {
+-        "id": f"chatcmpl-{request_id}",
++        "id": f"cmpl-{request_id}",
+         "object": "text_completion",
+         "choices": choices,
+         "created": int(time()),
+@@ -191,7 +206,7 @@ def _compose_serialize_stream_usage_chunk(
+     }
+ 
+     if model_name:
+-        data["model_name"] = model_name
++        data["model"] = model_name
+ 
+     if timings is not None:
+         data["timings"] = timings.model_dump(mode="json")
+@@ -313,6 +328,7 @@ async def stream_generate_completion(
+ 
+         # For aggregating usage
+         usage_stats_list = []
++        usage_prompt_groups = []
+ 
+         # Spec wants us to repeat each batch item n times
+         total_n = data.n * len(prompts)
+@@ -368,15 +384,20 @@ async def stream_generate_completion(
+             if finish_reason:
+                 remaining_n -= 1
+                 if return_usage:
+-                    usage_stats_list.append(get_usage_stats(generation))
+-                    if remaining_n == 0:
++                    usage_stats = get_usage_stats(generation)
++                    if usage_stats is not None:
++                        usage_stats_list.append(usage_stats)
++                        usage_prompt_groups.append(generation["index"] // data.n)
++                    if remaining_n == 0 and usage_stats_list:
+                         usage_chunk, usage_chunk_dict = _compose_serialize_stream_usage_chunk(
+                             request.state.id,
+-                            aggregate_usage_stats(usage_stats_list),
++                            aggregate_usage_stats(usage_stats_list, usage_prompt_groups),
+                             generation["index"],
+                             finish_reason,
+                             model_path.name,
+                             timings,
++                            eos_reason=generation.get("eos_reason"),
++                            stop_str=generation.get("stop_str"),
+                         )
+                         yield usage_chunk
+                         xlogger.debug(
+@@ -505,7 +526,9 @@ async def generate_completion(
+             if isinstance(r, Exception):
+                 raise r
+             generations.append(r)
+-        response = _compose_response(request.state.id, generations, model_path.name, return_usage)
++        response = _compose_response(
++            request.state.id, generations, model_path.name, return_usage, data.n
++        )
+ 
+         xlogger.debug(f"{request_tag(request)} completion finished", {"response": response})
+         return response
+diff --git a/endpoints/OAI/utils/stream_parser.py b/endpoints/OAI/utils/stream_parser.py
+index 09808e2..f6630dc 100644
+--- a/endpoints/OAI/utils/stream_parser.py
++++ b/endpoints/OAI/utils/stream_parser.py
+@@ -163,9 +163,15 @@ class TagStreamParser:
+                 self._holding_ws = True
+                 return
+ 
+-        if self.in_reasoning and not self.in_tool and not self.tool_calls_in_reasoning:
++        if self.in_reasoning and not self.in_tool and (
++            not self.tool_calls_in_reasoning or self.tool_end is None
++        ):
+             if tag in (self.tool_start, self.tool_end):
+-                # Treat tool tags inside reasoning as plain reasoning text
++                # Treat tool tags inside reasoning as plain reasoning text.
++                # Unclosed tool formats (tool_end is None, e.g. Mistral) can
++                # never exit tool mode once entered, so latching inside
++                # reasoning would swallow the closing reasoning tag and the
++                # entire final response.
+                 events.append((REASONING, tag))
+                 return
+ 
 diff --git a/endpoints/OAI/utils/system_page_align.py b/endpoints/OAI/utils/system_page_align.py
 new file mode 100644
 index 0000000..b7cdd3f
@@ -1509,6 +2288,132 @@ index 0000000..b7cdd3f
 +        f"(+{target_len - base_len}, align={align}, mode={mode})"
 +    )
 +    return aligned_messages, target_len
+diff --git a/endpoints/OAI/utils/toolcall_formats/common.py b/endpoints/OAI/utils/toolcall_formats/common.py
+index 1ab1b9d..5eb668b 100644
+--- a/endpoints/OAI/utils/toolcall_formats/common.py
++++ b/endpoints/OAI/utils/toolcall_formats/common.py
+@@ -45,7 +45,7 @@ def param_types_from_tools(tools) -> ParamTypes:
+     """
+     Declared parameter types per function from the request's tool definitions
+     (ToolSpec objects or the equivalent dicts). A parameter without a single
+-    `type` in its schema (anyOf, missing) maps to None, which keeps the
++    `type` in its schema (several types, missing) maps to None, which keeps the
+     type-guessing coercion for it.
+     """
+ 
+@@ -66,15 +66,33 @@ def param_types_from_tools(tools) -> ParamTypes:
+         properties = parameters.get("properties") if isinstance(parameters, dict) else None
+         declared = {}
+         for key, schema in (properties or {}).items():
+-            schema_type = schema.get("type") if isinstance(schema, dict) else None
+-            # JSON Schema allows the same single type as "string" or ["string"].
+-            if isinstance(schema_type, list) and len(schema_type) == 1:
+-                schema_type = schema_type[0]
+-            declared[key] = schema_type if isinstance(schema_type, str) else None
++            declared[key] = _declared_type(schema)
+         types[name] = declared
+     return types
+ 
+ 
++def _declared_type(schema) -> Optional[str]:
++    """
++    The single type a parameter schema declares, or None. JSON Schema allows the
++    same single type as "string" or ["string"], and a nullable parameter (an
++    Optional field in Pydantic) adds "null" to it as ["string", "null"] or
++    anyOf/oneOf branches; "null" is dropped, so the value is typed by the one
++    type that is left.
++    """
++
++    if not isinstance(schema, dict):
++        return None
++    schema_type = schema.get("type")
++    if schema_type is None:
++        branches = schema.get("anyOf") or schema.get("oneOf")
++        if isinstance(branches, list):
++            schema_type = [b.get("type") if isinstance(b, dict) else None for b in branches]
++    if isinstance(schema_type, list):
++        non_null = [t for t in schema_type if t != "null"]
++        schema_type = non_null[0] if len(non_null) == 1 else None
++    return schema_type if isinstance(schema_type, str) else None
++
++
+ def coerce_param_value(raw: str, declared: Optional[str] = None) -> any:
+     """Coerce a raw parameter value string to the appropriate Python type.
+ 
+diff --git a/endpoints/OAI/utils/toolcall_formats/mistral.py b/endpoints/OAI/utils/toolcall_formats/mistral.py
+index 140bd3f..dd555e6 100644
+--- a/endpoints/OAI/utils/toolcall_formats/mistral.py
++++ b/endpoints/OAI/utils/toolcall_formats/mistral.py
+@@ -32,36 +32,45 @@ DETECT = FormatSignature(
+     reasoning_tags=("[THINK]", "[/THINK]"),
+ )
+ 
+-_TOOLCALL_PAIR = re.compile(
+-    r"\[TOOL_CALLS]\s*(\S+?)\s*\[ARGS]\s*(\{.*?)(?=\[TOOL_CALLS]|$)", re.DOTALL
++_TOOLCALL_HEADER = re.compile(
++    r"\[TOOL_CALLS]\s*([^\s\[]+?)\s*(?:\[CALL_ID]\s*([^\s\[]+?)\s*)?\[ARGS]\s*", re.DOTALL
+ )
++_JSON_DECODER = json.JSONDecoder()
+ 
+ 
+ def parse_toolcalls(text: str) -> list[ToolCall]:
+-    matches = _TOOLCALL_PAIR.findall(text)
+-    if not matches:
+-        return []
+-
+     results = []
+-    for func_name, raw_args in matches:
+-        func_name = func_name.strip()
+-        raw_args = raw_args.strip()
++    pos = 0
++    length = len(text)
++
++    while pos < length:
++        match = _TOOLCALL_HEADER.search(text, pos)
++        if not match:
++            break
++
++        func_name = match.group(1).strip()
++        call_id = match.group(2).strip() if match.group(2) else None
++        arg_pos = match.end()
++
+         if not func_name:
++            pos = arg_pos
+             continue
+ 
+         try:
+-            arguments = json.loads(raw_args)
++            arguments, end_pos = _JSON_DECODER.raw_decode(text, arg_pos)
+         except json.JSONDecodeError as e:
+             xlogger.warning(
+                 "mistral: Failed to parse tool call arguments",
+                 {
+                     "exception": str(e),
+                     "function": func_name,
+-                    "raw_args": raw_args,
+                 },
+             )
++            pos = arg_pos
+             continue
+ 
++        pos = end_pos
++
+         if not isinstance(arguments, dict):
+             xlogger.warning(
+                 "mistral: Arguments is not a dict",
+@@ -70,7 +79,11 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
+             continue
+ 
+         args_json = json.dumps(arguments, ensure_ascii=False)
+-        results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
++        func = Tool(name=func_name, arguments=args_json)
++        if call_id:
++            results.append(ToolCall(id=call_id, function=func))
++        else:
++            results.append(ToolCall(function=func))
+ 
+     xlogger.debug(
+         f"mistral: Parsed {len(results)} tool calls",
 diff --git a/endpoints/OAI/utils/turn_token_cache.py b/endpoints/OAI/utils/turn_token_cache.py
 new file mode 100644
 index 0000000..52ad6fc
@@ -1977,20 +2882,71 @@ index 0000000..52ad6fc
 +
 +    return None
 diff --git a/endpoints/core/router.py b/endpoints/core/router.py
-index 5127e3e..b4166da 100644
+index 5127e3e..2634946 100644
 --- a/endpoints/core/router.py
 +++ b/endpoints/core/router.py
-@@ -1,7 +1,9 @@
+@@ -1,9 +1,12 @@
  import asyncio
++import math
  import os
  import pathlib
+-from typing import Optional
 +import time
- from typing import Optional
++from typing import Annotated, List, Optional
 +from pydantic import BaseModel
  from common.multimodal import MultimodalEmbeddingWrapper
- from fastapi import APIRouter, Depends, HTTPException, Request, Response
+-from fastapi import APIRouter, Depends, HTTPException, Request, Response
++from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
  from fastapi.responses import JSONResponse
-@@ -444,6 +446,153 @@ async def unload_model():
+ from ruamel.yaml import YAML
+ from ruamel.yaml.error import YAMLError
+@@ -28,7 +31,14 @@ from common.metrics import MetricsManager
+ from endpoints.OAI.utils.chat_completion import format_messages_with_template
+ from endpoints.core.types.auth import AuthPermissionResponse
+ from endpoints.core.types.download import DownloadRequest, DownloadResponse
+-from endpoints.core.types.lora import LoraList, LoraLoadRequest, LoraLoadResponse
++from endpoints.core.types.lora import (
++    LlamaLoraAdapter,
++    LlamaLoraAdapterUpdate,
++    LoraList,
++    LoraLoadRequest,
++    LoraLoadResponse,
++    LoraUnloadRequest,
++)
+ from endpoints.core.types.model import (
+     EmbeddingModelLoadRequest,
+     LoadOptionsParseRequest,
+@@ -61,7 +71,11 @@ from endpoints.core.types.token import (
+     TokenEncodeRequest,
+     TokenEncodeResponse,
+ )
+-from endpoints.core.utils.lora import get_active_loras, get_lora_list
++from endpoints.core.utils.lora import (
++    get_active_loras,
++    get_llama_lora_adapters,
++    get_lora_list,
++)
+ from endpoints.core.utils.model import (
+     get_current_model,
+     get_current_model_list,
+@@ -377,9 +391,13 @@ async def server_status(request: Request) -> StatusResponse:
+     snapshot = status_display.snapshot()
+     snapshot["job_text"] = job_text_enabled()
+     container = model.container
+-    snapshot["model"] = (
+-        str(container.model_dir) if container and getattr(container, "loaded", False) else None
+-    )
++    is_loaded = bool(container and getattr(container, "loaded", False))
++    snapshot["model"] = str(container.model_dir) if is_loaded else None
++    get_loras = getattr(container, "get_loras", None) if is_loaded else None
++    snapshot["loras"] = [
++        {"name": lora.name, "scaling": lora.scaling}
++        for lora in (get_loras() if callable(get_loras) else [])
++    ]
+     info = package_version_info("exllamav3")
+     snapshot["backend"] = {"name": "exllamav3", **info} if info else None
+     if get_key_permission(request) != "admin":
+@@ -444,6 +462,153 @@ async def unload_model():
      await model.unload_model(skip_wait=True)
  
  
@@ -2144,23 +3100,313 @@ index 5127e3e..b4166da 100644
  @router.post("/v1/download", dependencies=[Depends(check_admin_key)])
  async def download_model(request: Request, data: DownloadRequest) -> DownloadResponse:
      """Downloads a model from HuggingFace."""
+@@ -533,10 +698,96 @@ async def load_lora(data: LoraLoadRequest) -> LoraLoadResponse:
+     "/v1/lora/unload",
+     dependencies=[Depends(check_admin_key), Depends(check_model_container)],
+ )
+-async def unload_loras():
++async def unload_loras(data: Annotated[Optional[LoraUnloadRequest], Body()] = None):
+     """Unloads the currently loaded loras."""
+ 
+-    await model.unload_loras()
++    await model.unload_loras(skip_wait=data.skip_queue if data else False)
++
++
++# llama-server compatible LoRA adapter endpoints
++@router.get("/lora-adapters", dependencies=[Depends(check_api_key)])
++async def llama_list_lora_adapters(request: Request) -> List[LlamaLoraAdapter]:
++    """
++    Lists LoRA adapters in llama-server's `/lora-adapters` shape.
++
++    Admin keys see all discovered PEFT adapters in `lora_dir` (active adapters
++    at their current scale, inactive adapters at 0.0). Non-admin keys see only
++    currently active adapters.
++    """
++
++    lora_path = pathlib.Path(config.lora.lora_dir)
++    include_available = get_key_permission(request) == "admin"
++    return get_llama_lora_adapters(lora_path.resolve(), include_available=include_available)
++
++
++@router.post(
++    "/lora-adapters",
++    dependencies=[Depends(check_admin_key), Depends(check_model_container)],
++)
++async def llama_set_lora_adapters(
++    data: List[LlamaLoraAdapterUpdate],
++) -> List[LlamaLoraAdapter]:
++    """
++    Sets active LoRA adapters and scales in llama-server's `/lora-adapters`
++    shape. Adapters omitted or given scale 0.0 are disabled; active adapters
++    are applied globally to the loaded model.
++    """
++
++    lora_dir = pathlib.Path(config.lora.lora_dir)
++    catalog = get_llama_lora_adapters(lora_dir.resolve(), include_available=True)
++    by_id = {entry.id: entry.path for entry in catalog}
++
++    desired: dict[str, float] = {}
++    for item in data:
++        if not math.isfinite(item.scale):
++            error_message = handle_request_error(
++                "LoRA adapter scale must be a finite number.",
++                exc_info=False,
++            ).error.message
++            raise HTTPException(400, error_message)
++
++        adapter_name = item.path or item.name
++        if not adapter_name:
++            if item.id is None:
++                error_message = handle_request_error(
++                    "Each LoRA adapter entry must specify an id or path.",
++                    exc_info=False,
++                ).error.message
++                raise HTTPException(400, error_message)
++            adapter_name = by_id.get(item.id)
++            if adapter_name is None:
++                error_message = handle_request_error(
++                    f"Unknown LoRA adapter id: {item.id}.",
++                    exc_info=False,
++                ).error.message
++                raise HTTPException(400, error_message)
++
++        if item.scale == 0.0:
++            desired.pop(adapter_name, None)
++        else:
++            desired[adapter_name] = float(item.scale)
++
++    if not desired:
++        await model.unload_loras()
++    else:
++        if not lora_dir.exists():
++            error_message = handle_request_error(
++                "A parent lora directory does not exist for load. Check your config.yml?",
++                exc_info=False,
++            ).error.message
++            raise HTTPException(400, error_message)
++
++        loras = [{"name": name, "scaling": scale} for name, scale in desired.items()]
++        load_result = await model.load_loras(lora_dir, loras=loras)
++        failures = unwrap(load_result.get("failure"), [])
++        if failures:
++            error_message = handle_request_error(
++                f"Failed to load LoRA adapter(s): {', '.join(failures)}.",
++                exc_info=False,
++            ).error.message
++            raise HTTPException(400, error_message)
++
++    return get_llama_lora_adapters(lora_dir.resolve(), include_available=True)
+ 
+ 
+ @router.get("/v1/model/embedding/list", dependencies=[Depends(check_api_key)])
+diff --git a/endpoints/core/types/lora.py b/endpoints/core/types/lora.py
+index 8435a8a..da4679f 100644
+--- a/endpoints/core/types/lora.py
++++ b/endpoints/core/types/lora.py
+@@ -41,3 +41,26 @@ class LoraLoadResponse(BaseModel):
+ 
+     success: List[str] = Field(default_factory=list)
+     failure: List[str] = Field(default_factory=list)
++
++
++class LoraUnloadRequest(BaseModel):
++    """Optional options for unloading LoRAs."""
++
++    skip_queue: bool = False
++
++
++class LlamaLoraAdapter(BaseModel):
++    """llama-server compatible LoRA adapter entry for /lora-adapters."""
++
++    id: int
++    path: str
++    scale: float = 0.0
++
++
++class LlamaLoraAdapterUpdate(BaseModel):
++    """llama-server compatible LoRA adapter update entry for POST /lora-adapters."""
++
++    id: Optional[int] = None
++    path: Optional[str] = None
++    name: Optional[str] = None
++    scale: float = 1.0
+diff --git a/endpoints/core/types/model.py b/endpoints/core/types/model.py
+index 1e7fe26..461ad09 100644
+--- a/endpoints/core/types/model.py
++++ b/endpoints/core/types/model.py
+@@ -8,6 +8,7 @@ from typing import ClassVar, List, Literal, Optional, Union
+ from common.config_models import LoggingConfig
+ from common.logger import xlogger
+ from common.tabby_config import config
++from endpoints.core.types.lora import LoraLoadInfo
+ 
+ 
+ class ModelCardParameters(BaseModel):
+@@ -258,6 +259,10 @@ class ModelLoadRequest(_WarnOnUnknownFields):
+     inkling: Optional[bool] = None
+ 
+     # Non-config arguments
++    loras: Optional[List[LoraLoadInfo]] = Field(
++        default=None,
++        description="LoRA adapters to attach during load, before warmup and generator creation",
++    )
+     draft_model: Optional[DraftModelLoadRequest] = None
+     skip_queue: Optional[bool] = False
+     inherit_defaults: Optional[bool] = Field(
+diff --git a/endpoints/core/types/status.py b/endpoints/core/types/status.py
+index 3716e6d..a9e36ca 100644
+--- a/endpoints/core/types/status.py
++++ b/endpoints/core/types/status.py
+@@ -2,6 +2,8 @@ from typing import List, Optional
+ 
+ from pydantic import BaseModel, Field
+ 
++from endpoints.core.types.lora import LoraLoadInfo
++
+ 
+ class StatusJob(BaseModel):
+     """A generation job, in progress or recently finished."""
+@@ -59,6 +61,10 @@ class StatusResponse(BaseModel):
+             "make (an inline load, another client) changed it; null without a model"
+         ),
+     )
++    loras: List[LoraLoadInfo] = Field(
++        default_factory=list,
++        description="LoRA adapters currently applied to the loaded model, in load order",
++    )
+     cache: Optional[dict] = Field(
+         default=None, description="The engine's cache statistics, when a model is loaded"
+     )
 diff --git a/endpoints/core/utils/lora.py b/endpoints/core/utils/lora.py
-index c8c9cc4..9a6c544 100644
+index c8c9cc4..969788b 100644
 --- a/endpoints/core/utils/lora.py
 +++ b/endpoints/core/utils/lora.py
-@@ -18,11 +18,7 @@ def get_lora_list(lora_path: pathlib.Path):
- def get_active_loras():
+@@ -1,30 +1,90 @@
+ import pathlib
++from typing import List
+ 
+ from common import model
+-from endpoints.core.types.lora import LoraCard, LoraList
++from endpoints.core.types.lora import LlamaLoraAdapter, LoraCard, LoraList
+ 
++# How deep below `lora_dir` to look for PEFT adapter folders.
++MAX_LORA_SEARCH_DEPTH = 4
+ 
+-def get_lora_list(lora_path: pathlib.Path):
+-    """Get the list of Lora cards from the provided path."""
+-    lora_list = LoraList()
+-    for path in lora_path.iterdir():
+-        if path.is_dir():
+-            lora_card = LoraCard(id=path.name)
+-            lora_list.data.append(lora_card)
+ 
+-    return lora_list
++def _discover_lora_names(lora_path: pathlib.Path) -> List[str]:
++    """
++    Find PEFT adapter directories (containing adapter_config.json) under
++    lora_path, returning deterministic POSIX paths relative to lora_path.
++    """
+ 
++    if not lora_path.is_dir():
++        return []
+ 
+-def get_active_loras():
++    root = lora_path.resolve()
++    found: List[str] = []
++    seen = {root}
++
++    def scan(directory: pathlib.Path, depth: int):
++        try:
++            entries = sorted(directory.iterdir(), key=lambda p: p.name)
++        except OSError:
++            return
++
++        for child in entries:
++            if child.name.startswith(".") or not child.is_dir():
++                continue
++
++            if (child / "adapter_config.json").is_file():
++                found.append(child.relative_to(root).as_posix())
++                continue
++
++            if depth < MAX_LORA_SEARCH_DEPTH:
++                real = child.resolve()
++                if real not in seen:
++                    seen.add(real)
++                    scan(child, depth + 1)
++
++    scan(root, 1)
++    return sorted(found)
++
++
++def get_lora_list(lora_path: pathlib.Path) -> LoraList:
++    """Get the list of PEFT Lora cards from the provided path."""
++
++    return LoraList(data=[LoraCard(id=name) for name in _discover_lora_names(lora_path)])
++
++
++def get_active_loras() -> LoraList:
      if model.container:
-         active_loras = [
+-        active_loras = [
 -            LoraCard(
 -                id=pathlib.Path(lora.lora_path).parent.name,
 -                scaling=lora.lora_scaling * lora.lora_r / lora.lora_alpha,
 -            )
 -            for lora in model.container.get_loras()
-+            LoraCard(id=lora.name, scaling=lora.scaling) for lora in model.container.get_loras()
-         ]
+-        ]
++        get_loras = getattr(model.container, "get_loras", None)
++        loaded = get_loras() if callable(get_loras) else []
++        active_loras = [LoraCard(id=lora.name, scaling=lora.scaling) for lora in loaded]
      else:
          active_loras = []
+ 
+     return LoraList(data=active_loras)
++
++
++def get_llama_lora_adapters(
++    lora_path: pathlib.Path, include_available: bool = True
++) -> List[LlamaLoraAdapter]:
++    """
++    Build llama-server compatible `/lora-adapters` entries with deterministic
++    integer IDs. Active adapters report their requested scale; available
++    inactive adapters report 0.0 (only included when include_available is True).
++    """
++
++    active_list = get_active_loras().data
++    active_scales = {card.id: float(card.scaling or 0.0) for card in active_list}
++
++    if include_available:
++        names = _discover_lora_names(lora_path)
++        known = set(names)
++        for card in active_list:
++            if card.id not in known:
++                names.append(card.id)
++                known.add(card.id)
++    else:
++        names = [card.id for card in active_list]
++
++    return [
++        LlamaLoraAdapter(id=index, path=name, scale=active_scales.get(name, 0.0))
++        for index, name in enumerate(names)
++    ]
+diff --git a/endpoints/core/utils/model.py b/endpoints/core/utils/model.py
+index 8f09fda..baa02cb 100644
+--- a/endpoints/core/utils/model.py
++++ b/endpoints/core/utils/model.py
+@@ -271,9 +271,10 @@ SOURCE_USE_AS_DEFAULT = "use_as_default"
+ # Load request fields that aren't settings of the model itself
+ NON_SETTING_FIELDS = {"model_name", "draft_model", "skip_queue", "inherit_defaults"}
+ 
+-# Load options a form leaves out: backend has a single choice for now. A value
+-# set for one still applies; a form passes it through unchanged
+-LOAD_OPTIONS_HIDDEN = {"backend"}
++# Load options a form leaves out: backend has a single choice for now, and
++# loras has its own panel on the status page. A value set for one still
++# applies; a form passes it through unchanged
++LOAD_OPTIONS_HIDDEN = {"backend", "loras"}
+ 
+ # The load options in the order a form shows them. Every option a load request
+ # can set, other than the hidden ones, is in one group (tests/test_status_page.py
 diff --git a/endpoints/server.py b/endpoints/server.py
 index ae1d23f..0e4670c 100644
 --- a/endpoints/server.py
@@ -2203,11 +3449,724 @@ index ae1d23f..0e4670c 100644
          host=host,
          port=port,
          log_config=UVICORN_LOG_CONFIG,
+diff --git a/endpoints/ui/static/app.js b/endpoints/ui/static/app.js
+index 4030e44..e6e168b 100644
+--- a/endpoints/ui/static/app.js
++++ b/endpoints/ui/static/app.js
+@@ -94,7 +94,7 @@ function loadLibrary(name) {
+ const formattedContent = new WeakMap();
+ 
+ function reformatReplies() {
+-  const stick = nearBottom();
++  const stick = threadFollow;
+   for (const node of document.querySelectorAll("#messages .content.markdown")) {
+     const msg = formattedContent.get(node);
+     if (msg) setContent(node, msg);
+@@ -837,14 +837,18 @@ function renderSessionList() {
+ let live = null;
+ let renderQueued = false;
+ 
++let threadFollow = true;
++let lastThreadScrollTop = 0;
++
+ function nearBottom() {
+   const t = $("thread");
+-  return t.scrollHeight - t.scrollTop - t.clientHeight < 80;
++  return t.scrollHeight - t.scrollTop - t.clientHeight <= 24;
+ }
+ 
+ function scrollToBottom() {
+   const t = $("thread");
+   t.scrollTop = t.scrollHeight;
++  lastThreadScrollTop = t.scrollTop;
+ }
+ 
+ function statsText(msg) {
+@@ -872,12 +876,29 @@ function renderMessage(msg, index) {
+ 
+   let reasoningText = null;
+   let reasoningBox = null;
++  let reasoningState = null;
+   if (msg.role === "assistant" && (msg.reasoning || streaming)) {
++    const thinking = streaming && !!msg.reasoning && !msg.content;
++    const gen = streaming ? state.generating : null;
++    let reasoningSeconds = !streaming ? msg.reasoningSeconds : null;
++    if (streaming && msg.reasoning && gen) {
++      const start = gen.reasoningStartedAt || gen.startedAt;
++      const end = gen.reasoningEndedAt || Date.now();
++      reasoningSeconds = Math.max(1, Math.round((end - start) / 1000));
++    }
+     reasoningText = el("div", { class: "reasoning-text" }, msg.reasoning || "");
++    reasoningState = el(
++      "span",
++      { class: "reasoning-state" },
++      reasoningSeconds ? `${reasoningSeconds}s` : "",
++    );
+     reasoningBox = el(
+       "details",
+-      { class: "reasoning", open: !msg.content },
+-      el("summary", {}, "Reasoning"),
++      {
++        class: "reasoning" + (thinking ? " thinking" : ""),
++        open: !settings.collapseReasoning && !msg.content,
++      },
++      el("summary", {}, "Reasoning", reasoningState),
+       reasoningText,
+     );
+     reasoningBox.hidden = !msg.reasoning;
+@@ -913,7 +934,7 @@ function renderMessage(msg, index) {
+ 
+   body.append(el("div", { class: "message-meta" }, stats, actions));
+ 
+-  if (streaming) live = { body, content, reasoningText, reasoningBox, error, stats };
++  if (streaming) live = { body, content, reasoningText, reasoningBox, reasoningState, error, stats };
+ 
+   return el(
+     "div",
+@@ -948,6 +969,7 @@ function renderThread() {
+   updateSystemPreview();
+   $("empty-state").hidden = session.messages.length > 0;
+   updateComposer();
++  threadFollow = true;
+   scrollToBottom();
+ }
+ 
+@@ -956,19 +978,27 @@ function updateLive() {
+   const gen = state.generating;
+   if (!live || !gen || gen.session !== session) return;
+ 
+-  const stick = nearBottom();
+   const msg = gen.message;
+   setContent(live.content, msg);
+   if (live.reasoningText) {
+     live.reasoningText.textContent = msg.reasoning;
+     live.reasoningBox.hidden = !msg.reasoning;
++    if (msg.reasoning && !gen.reasoningStartedAt) gen.reasoningStartedAt = Date.now();
++    if (msg.content && msg.reasoning && !gen.reasoningEndedAt) gen.reasoningEndedAt = Date.now();
++    live.reasoningBox.classList.toggle("thinking", !!msg.reasoning && !msg.content);
++    if (msg.reasoning) {
++      const start = gen.reasoningStartedAt || gen.startedAt;
++      const end = gen.reasoningEndedAt || Date.now();
++      const seconds = Math.max(1, Math.round((end - start) / 1000));
++      live.reasoningState.textContent = `${seconds}s`;
++    }
+     if (msg.content && !gen.collapsedReasoning) {
+       live.reasoningBox.open = false;
+       gen.collapsedReasoning = true;
+     }
+   }
+   live.stats.textContent = statsText(msg);
+-  if (stick) scrollToBottom();
++  if (threadFollow) scrollToBottom();
+ }
+ 
+ function queueLiveUpdate() {
+@@ -1086,7 +1116,13 @@ async function generate() {
+   s.messages.push(msg);
+ 
+   const controller = new AbortController();
+-  state.generating = { session: s, message: msg, controller, collapsedReasoning: false };
++  state.generating = {
++    session: s,
++    message: msg,
++    controller,
++    collapsedReasoning: false,
++    startedAt: Date.now(),
++  };
+   setStatus("");
+   renderThread();
+ 
+@@ -1131,7 +1167,16 @@ async function generate() {
+       if (e.status === 401) openConnectionDialog();
+     }
+   } finally {
+-    if (!msg.reasoning) delete msg.reasoning;
++    if (msg.reasoning) {
++      const gen = state.generating;
++      const start = gen.reasoningStartedAt || gen.startedAt;
++      msg.reasoningSeconds = Math.max(
++        1,
++        Math.round(((gen.reasoningEndedAt || Date.now()) - start) / 1000),
++      );
++    } else {
++      delete msg.reasoning;
++    }
+     state.generating = null;
+     if (!s.deleted) persistSession(s);
+     if (session === s) renderThread();
+@@ -1448,7 +1493,10 @@ function renderNotebook() {
+ function writeToEditor(start, end, text, view = {}) {
+   let area = $("notebook-text");
+   const moved = view.scrollTop !== undefined && area.scrollTop !== view.scrollTop;
+-  if (moved) view.follow = area.scrollHeight - area.scrollTop - area.clientHeight < 80;
++  if (moved) {
++    const dist = area.scrollHeight - area.scrollTop - area.clientHeight;
++    view.follow = area.scrollTop > view.scrollTop ? dist <= 24 : dist <= 1;
++  }
+   const scrollTop = area.scrollTop;
+ 
+   view.inserting = true;
+@@ -2152,6 +2200,11 @@ function applyFormatting() {
+   $("markdown-label").textContent = `Replies: ${settings.markdown ? "formatted" : "raw text"}`;
+ }
+ 
++function applyReasoning() {
++  $("reasoning-label").textContent = `Reasoning: ${settings.collapseReasoning ? "collapsed" : "expanded"}`;
++  $("toggle-reasoning").setAttribute("aria-pressed", String(settings.collapseReasoning));
++}
++
+ function closeDrawers() {
+   $("sidebar").classList.remove("open");
+   $("panel").classList.remove("open");
+@@ -2340,6 +2393,34 @@ function bindEvents() {
+     if (!isNotebook(session)) renderThread();
+   });
+ 
++  $("toggle-reasoning").addEventListener("click", () => {
++    settings.collapseReasoning = !settings.collapseReasoning;
++    save("settings", settings);
++    applyReasoning();
++    if (!isNotebook(session)) renderThread();
++  });
++
++  const thread = $("thread");
++  thread.addEventListener(
++    "wheel",
++    (e) => {
++      if (e.deltaY < 0 && thread.scrollHeight > thread.clientHeight) threadFollow = false;
++      else if (e.deltaY > 0 && nearBottom()) threadFollow = true;
++    },
++    { passive: true },
++  );
++  thread.addEventListener(
++    "scroll",
++    () => {
++      const top = thread.scrollTop;
++      const dist = thread.scrollHeight - top - thread.clientHeight;
++      if (top < lastThreadScrollTop && dist > 1) threadFollow = false;
++      else if (top > lastThreadScrollTop && dist <= 24) threadFollow = true;
++      lastThreadScrollTop = top;
++    },
++    { passive: true },
++  );
++
+   $("theme-select").addEventListener("change", () => {
+     settings.theme = $("theme-select").value;
+     save("settings", settings);
+@@ -2374,6 +2455,7 @@ async function init() {
+   renderThemeMenu();
+   applyTheme();
+   applyFormatting();
++  applyReasoning();
+   applySidePanels();
+   bindEvents();
+ 
+diff --git a/endpoints/ui/static/index.html b/endpoints/ui/static/index.html
+index 621f1dc..ee059aa 100644
+--- a/endpoints/ui/static/index.html
++++ b/endpoints/ui/static/index.html
+@@ -34,6 +34,10 @@
+           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V5h16v2M9 19h6M12 5v14"/></svg>
+           <span id="markdown-label">Replies</span>
+         </button>
++        <button id="toggle-reasoning" class="sidebar-item" type="button" aria-pressed="false" title="Collapse reasoning traces by default, or leave them expanded">
++          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h10M4 17h16"/><path d="m16 10 2 2 2-2"/></svg>
++          <span id="reasoning-label">Reasoning: expanded</span>
++        </button>
+         <a class="sidebar-item" href="status.html" target="tabby-status">
+           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+           <span>Server status</span>
+diff --git a/endpoints/ui/static/shared.js b/endpoints/ui/static/shared.js
+index 1979176..0eff613 100644
+--- a/endpoints/ui/static/shared.js
++++ b/endpoints/ui/static/shared.js
+@@ -44,7 +44,10 @@ export function remove(key) {
+ }
+ 
+ // Connection and display settings, shared by both pages
+-export const settings = Object.assign({ baseUrl: "", apiKey: "", theme: "", markdown: true }, load("settings", {}));
++export const settings = Object.assign(
++  { baseUrl: "", apiKey: "", theme: "", markdown: true, collapseReasoning: false },
++  load("settings", {}),
++);
+ // Theme names from before the theme menu ("light", "dark") map to their new names
+ settings.theme = window.tabbyTheme.normalize(settings.theme);
+ 
+diff --git a/endpoints/ui/static/status.css b/endpoints/ui/static/status.css
+index ba469e4..7a0547a 100644
+--- a/endpoints/ui/static/status.css
++++ b/endpoints/ui/static/status.css
+@@ -172,6 +172,82 @@ button.bar-button:hover { border-color: var(--accent); }
+ #models-pane .model-info .name.loading { color: var(--fg-muted); font-weight: 400; }
+ #models-pane .model-list { max-height: 280px; }
+ 
++/* ---- LoRAs ---- */
++
++.lora-actions {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++
++.lora-list {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  max-height: 180px;
++  overflow-y: auto;
++}
++
++.lora-list .empty { margin: 2px 0; }
++
++.lora-row {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  padding: 4px 6px;
++  border-radius: 6px;
++  border: 1px solid transparent;
++}
++
++.lora-row.active {
++  background: color-mix(in srgb, var(--ok) 8%, transparent);
++  border-color: color-mix(in srgb, var(--ok) 25%, transparent);
++}
++
++.lora-name {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  min-width: 0;
++  flex: 1;
++  cursor: pointer;
++}
++
++.lora-name input { accent-color: var(--accent); flex: none; }
++
++.lora-label {
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  font-family: var(--mono);
++  font-size: 12px;
++}
++
++.lora-scale {
++  width: 68px;
++  flex: none;
++  padding: 2px 6px;
++  font-family: var(--mono);
++  font-size: 12px;
++  text-align: right;
++}
++
++.lora-footer {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  margin-top: 8px;
++}
++
++.lora-footer .hint { margin: 0; flex: 1; }
++
++.small-button.primary {
++  background: var(--accent);
++  border-color: var(--accent);
++  color: #fff;
++}
++
+ .options-target {
+   font-size: 12px;
+   text-transform: none;
+diff --git a/endpoints/ui/static/status.html b/endpoints/ui/static/status.html
+index 681bbd4..ee699bc 100644
+--- a/endpoints/ui/static/status.html
++++ b/endpoints/ui/static/status.html
+@@ -42,6 +42,23 @@
+         <div id="model-info" class="model-info"></div>
+       </div>
+ 
++      <div class="card" id="lora-card">
++        <div class="section-head">
++          <h2>LoRAs</h2>
++          <div class="lora-actions">
++            <button id="unload-loras" class="small-button" type="button" disabled>Unload</button>
++            <button id="refresh-loras" class="icon-button small" type="button" aria-label="Refresh LoRA list" title="Refresh">
++              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
++            </button>
++          </div>
++        </div>
++        <div id="lora-list" class="lora-list"></div>
++        <div class="lora-footer">
++          <button id="apply-loras" class="small-button primary" type="button" disabled>Apply</button>
++          <p id="lora-message" class="hint"></p>
++        </div>
++      </div>
++
+       <div class="card">
+         <div class="section-head">
+           <h2>Models</h2>
+diff --git a/endpoints/ui/static/status.js b/endpoints/ui/static/status.js
+index 6d12b54..ada5729 100644
+--- a/endpoints/ui/static/status.js
++++ b/endpoints/ui/static/status.js
+@@ -49,6 +49,14 @@ const state = {
+   status: null,
+   // The loaded model's path as the last status poll reported it; undefined before the first poll
+   statusModel: undefined,
++  // Serialized active LoRAs from the last poll, to notice external switches
++  statusLoras: null,
++  // Available PEFT adapters (from /v1/loras) and currently active ones
++  loras: [],
++  activeLoras: [],
++  // Local checkbox/scale selections keyed by adapter name
++  loraDraft: new Map(),
++  loraBusy: false,
+   // Throughput samples, {t, gen, prefill} in tokens per second
+   history: [],
+   lastCounters: null,
+@@ -169,6 +177,7 @@ function renderModelInfo() {
+     return;
+   }
+ 
++  const activeLoras = getActiveLoras();
+   const p = model.parameters || {};
+   const rows = [
+     ["Context", p.max_seq_len?.toLocaleString()],
+@@ -178,6 +187,7 @@ function renderModelInfo() {
+     ["Template", p.prompt_template],
+     ["Vision", p.use_vision ? "yes" : null],
+     ["Draft", p.draft?.id],
++    ["LoRAs", activeLoras.length ? activeLoras.map((l) => `${l.name} (${l.scaling ?? 1})`).join(", ") : null],
+   ].filter(([, v]) => v !== undefined && v !== null && v !== "");
+ 
+   info.replaceChildren(
+@@ -186,6 +196,209 @@ function renderModelInfo() {
+   );
+ }
+ 
++// ---------------------------------------------------------------------------
++// LoRAs
++
++function getActiveLoras() {
++  if (Array.isArray(state.status?.loras)) return state.status.loras;
++  return state.activeLoras || [];
++}
++
++function setLoraMessage(text, isError = false) {
++  const message = $("lora-message");
++  if (!message) return;
++  message.textContent = text || "";
++  message.classList.toggle("error", isError);
++}
++
++function syncLoraDraftFromActive() {
++  const active = getActiveLoras();
++  const activeMap = new Map(active.map((l) => [l.name, l.scaling ?? 1.0]));
++  const next = new Map();
++  const names = new Set([...state.loras, ...activeMap.keys()]);
++  for (const name of names) {
++    const isActive = activeMap.has(name);
++    const prev = state.loraDraft.get(name);
++    next.set(name, {
++      checked: isActive,
++      scaling: isActive ? activeMap.get(name) : (prev?.scaling ?? 1.0),
++    });
++  }
++  state.loraDraft = next;
++}
++
++function renderLoraCard() {
++  const list = $("lora-list");
++  if (!list) return;
++  const admin = state.permission === "admin";
++  const hasModel = !!state.currentModel && !state.loading;
++  const active = getActiveLoras();
++  const activeMap = new Map(active.map((l) => [l.name, l.scaling ?? 1.0]));
++
++  const names = [...new Set([...state.loras, ...activeMap.keys()])].sort((a, b) => a.localeCompare(b));
++  for (const name of names) {
++    if (!state.loraDraft.has(name)) {
++      state.loraDraft.set(name, {
++        checked: activeMap.has(name),
++        scaling: activeMap.get(name) ?? 1.0,
++      });
++    }
++  }
++
++  function updateLoraButtons() {
++    $("unload-loras").disabled = !admin || !hasModel || state.loraBusy || !active.length;
++    const selected = [...state.loraDraft.entries()]
++      .filter(([n, v]) => names.includes(n) && v.checked)
++      .map(([n, v]) => [n, Number(v.scaling)]);
++    let changed = selected.length !== active.length;
++    if (!changed) {
++      for (const [n, s] of selected) {
++        if (!activeMap.has(n) || Number(activeMap.get(n)) !== s) {
++          changed = true;
++          break;
++        }
++      }
++    }
++    $("apply-loras").disabled = !admin || !hasModel || state.loraBusy || !names.length || !changed;
++  }
++  updateLoraButtons();
++
++  list.replaceChildren();
++  if (!names.length) {
++    list.append(el("p", { class: "muted empty" }, "No LoRA adapters found in the lora directory."));
++    return;
++  }
++
++  for (const name of names) {
++    const entry = state.loraDraft.get(name);
++    const isActive = activeMap.has(name);
++    const check = el("input", {
++      type: "checkbox",
++      checked: entry.checked,
++      disabled: !hasModel || state.loraBusy,
++      "aria-label": `Enable ${name}`,
++    });
++    check.addEventListener("change", () => {
++      entry.checked = check.checked;
++      updateLoraButtons();
++    });
++
++    const scale = el("input", {
++      type: "number",
++      class: "lora-scale",
++      value: String(entry.scaling),
++      step: "0.05",
++      title: "LoRA scaling factor",
++      "aria-label": `Scaling for ${name}`,
++      disabled: !hasModel || state.loraBusy,
++    });
++    scale.addEventListener("input", () => {
++      const parsed = Number(scale.value);
++      if (scale.value.trim() !== "" && Number.isFinite(parsed)) {
++        entry.scaling = parsed;
++        updateLoraButtons();
++      }
++    });
++    scale.addEventListener("change", () => {
++      const parsed = Number(scale.value);
++      if (scale.value.trim() !== "" && Number.isFinite(parsed)) {
++        entry.scaling = parsed;
++      } else {
++        scale.value = String(entry.scaling);
++      }
++      updateLoraButtons();
++    });
++
++    list.append(
++      el(
++        "div",
++        { class: "lora-row" + (isActive ? " active" : "") },
++        el(
++          "label",
++          { class: "lora-name", title: name },
++          check,
++          el("span", { class: "dot" + (isActive ? " ok" : "") }),
++          el("span", { class: "lora-label" }, name),
++        ),
++        scale,
++      ),
++    );
++  }
++}
++
++async function refreshLoras() {
++  if (state.permission !== "admin") return;
++  try {
++    const data = await (await api("/v1/loras")).json();
++    state.loras = (data.data || []).map((l) => l.id).sort((a, b) => a.localeCompare(b));
++  } catch (e) {
++    state.loras = [];
++    setLoraMessage(e.message, true);
++  }
++  if (state.currentModel) {
++    try {
++      const activeData = await (await api("/v1/lora")).json();
++      state.activeLoras = (activeData.data || []).map((l) => ({ name: l.id, scaling: l.scaling ?? 1.0 }));
++    } catch {
++      state.activeLoras = [];
++    }
++  } else {
++    state.activeLoras = [];
++  }
++  syncLoraDraftFromActive();
++  renderModelInfo();
++  renderLoraCard();
++}
++
++async function applyLoras() {
++  if (!state.currentModel || state.loading || state.loraBusy) return;
++  const selected = [...state.loraDraft.entries()]
++    .filter(([, v]) => v.checked)
++    .map(([name, v]) => ({ name, scaling: Number(v.scaling) }));
++
++  state.loraBusy = true;
++  setLoraMessage(selected.length ? "Applying LoRAs…" : "Unloading LoRAs…");
++  renderLoraCard();
++
++  try {
++    if (!selected.length) {
++      await api("/v1/lora/unload", { method: "POST" });
++      setLoraMessage("LoRAs unloaded.");
++    } else {
++      const res = await (await api("/v1/lora/load", { method: "POST", body: { loras: selected } })).json();
++      const failed = res.failure || [];
++      if (failed.length) {
++        setLoraMessage(`Failed to load: ${failed.join(", ")}`, true);
++      } else {
++        setLoraMessage(`Applied ${(res.success || []).length} LoRA(s).`);
++      }
++    }
++  } catch (e) {
++    setLoraMessage(e.message, true);
++  } finally {
++    state.loraBusy = false;
++    await refreshLoras();
++    poll();
++  }
++}
++
++async function unloadLoras() {
++  if (!state.currentModel || state.loading || state.loraBusy) return;
++  state.loraBusy = true;
++  setLoraMessage("Unloading LoRAs…");
++  renderLoraCard();
++  try {
++    await api("/v1/lora/unload", { method: "POST" });
++    setLoraMessage("LoRAs unloaded.");
++  } catch (e) {
++    setLoraMessage(e.message, true);
++  } finally {
++    state.loraBusy = false;
++    await refreshLoras();
++    poll();
++  }
++}
++
+ function renderModelList() {
+   const list = $("model-list");
+   const filter = $("model-filter").value.trim().toLowerCase();
+@@ -296,6 +509,7 @@ async function refreshModels() {
+ 
+   renderModelInfo();
+   renderModelList();
++  await refreshLoras();
+   syncOptions();
+ }
+ 
+@@ -996,7 +1210,19 @@ async function poll() {
+       if (state.statusModel !== undefined && data.model !== state.statusModel && !state.loading) refreshModels();
+       state.statusModel = data.model;
+ 
++      const prevStatusLoras = state.statusLoras;
++      const loraSig = JSON.stringify(data.loras || []);
++      const lorasChanged = prevStatusLoras !== null && loraSig !== prevStatusLoras;
++      state.statusLoras = loraSig;
+       state.status = data;
++      if (lorasChanged) {
++        state.activeLoras = data.loras || [];
++        syncLoraDraftFromActive();
++        renderModelInfo();
++        renderLoraCard();
++      } else if (prevStatusLoras === null && state.currentModel) {
++        renderModelInfo();
++      }
+       setPollState(true);
+       // A server that stopped keeping request text (restarted with the option off)
+       if (state.inspect && data.job_text === false) closeInspector();
+@@ -1488,6 +1714,9 @@ function bindEvents() {
+   $("models-pane").addEventListener("scroll", hideOptionTip, { passive: true });
+ 
+   $("refresh-models").addEventListener("click", refreshModels);
++  $("refresh-loras").addEventListener("click", refreshLoras);
++  $("apply-loras").addEventListener("click", applyLoras);
++  $("unload-loras").addEventListener("click", unloadLoras);
+   $("model-filter").addEventListener("input", () => {
+     // A selection the filter hides would otherwise beat the typed path
+     const filter = $("model-filter").value.trim().toLowerCase();
+diff --git a/endpoints/ui/static/style.css b/endpoints/ui/static/style.css
+index d6b656b..69c8a4d 100644
+--- a/endpoints/ui/static/style.css
++++ b/endpoints/ui/static/style.css
+@@ -387,6 +387,11 @@ a.sidebar-item { color: inherit; text-decoration: none; }
+   margin-left: 1px;
+ }
+ 
++/* Hide the response cursor while reasoning is streaming */
++.message-body.streaming:has(.reasoning.thinking:not([hidden])) .content::after {
++  content: none;
++}
++
+ @keyframes blink { 50% { opacity: 0; } }
+ 
+ /* While streaming formatted text, the cursor follows the last block */
+@@ -587,6 +592,28 @@ a.sidebar-item { color: inherit; text-decoration: none; }
+   user-select: none;
+ }
+ 
++.reasoning-state:not(:empty) {
++  margin-left: 6px;
++}
++
++.reasoning.thinking .reasoning-state:not(:empty)::before {
++  content: "";
++  display: inline-block;
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: var(--warn);
++  margin-right: 6px;
++  vertical-align: 1px;
++  animation: pulse 1s infinite alternate;
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .reasoning.thinking .reasoning-state:not(:empty)::before {
++    animation: none;
++  }
++}
++
+ .reasoning .reasoning-text {
+   white-space: pre-wrap;
+   overflow-wrap: anywhere;
 diff --git a/main.py b/main.py
-index b904ec9..bf07035 100644
+index b904ec9..6b90555 100644
 --- a/main.py
 +++ b/main.py
-@@ -237,7 +237,7 @@ def entrypoint(
+@@ -92,19 +92,20 @@ async def entrypoint_async():
+         model_path = pathlib.Path(config.model.model_dir)
+         model_path = model_path / model_name
+ 
++        lora_kwargs = {"lora_dir": config.lora.lora_dir}
++        if config.lora.loras:
++            lora_kwargs["loras"] = [
++                lora.model_dump(exclude_none=True) for lora in config.lora.loras
++            ]
++
+         # TODO: remove model_dump()
+         await model.load_model(
+             model_path.resolve(),
+             **config.model.model_dump(exclude_none=True),
+             draft_model=config.draft_model.model_dump(exclude_none=True),
++            **lora_kwargs,
+         )
+ 
+-        # Load loras after loading the model
+-        if config.lora.loras:
+-            lora_dir = pathlib.Path(config.lora.lora_dir)
+-            # TODO: remove model_dump()
+-            await model.container.load_loras(lora_dir.resolve(), **config.lora.model_dump())
+-
+     # If an initial embedding model name is specified, create a separate container
+     # and load the model
+     embedding_model_name = config.embeddings.embedding_model_name
+@@ -237,7 +238,7 @@ def entrypoint(
  
          # Exit cleanly on an outdated engine instead of printing a traceback
          try:
@@ -2745,10 +4704,10 @@ index 0000000..9542c2c
 +    unittest.main()
 diff --git a/tests/test_lora.py b/tests/test_lora.py
 new file mode 100644
-index 0000000..e17ac84
+index 0000000..6aaab39
 --- /dev/null
 +++ b/tests/test_lora.py
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,600 @@
 +"""Tests for LoRA loading and unloading on the ExLlamaV3 container."""
 +
 +import asyncio
@@ -2756,13 +4715,16 @@ index 0000000..e17ac84
 +from types import SimpleNamespace
 +
 +import pytest
++from fastapi.testclient import TestClient
 +
 +pytest.importorskip("exllamav3")
 +
 +import backends.exllamav3.model as model_module  # noqa: E402
 +from backends.exllamav3.model import ExllamaV3Container, LoadedLora  # noqa: E402
-+from common import model as common_model  # noqa: E402
-+from endpoints.core.utils.lora import get_active_loras  # noqa: E402
++from common import auth, model as common_model  # noqa: E402
++from common.tabby_config import config  # noqa: E402
++from endpoints.core.utils.lora import get_active_loras, get_lora_list  # noqa: E402
++from endpoints.server import setup_app  # noqa: E402
 +
 +
 +class FakeAdapter:
@@ -2854,6 +4816,10 @@ index 0000000..e17ac84
 +    container.use_tp = False
 +    container.disk_cache_kwargs = {}
 +    container.loras = []
++    container.initial_loras = []
++    container.lora_dir = None
++    container.model_dir = pathlib.Path("/models/fake")
++    container.warmup_enabled = False
 +    return container
 +
 +
@@ -3014,6 +4980,845 @@ index 0000000..e17ac84
 +
 +    assert result == {"success": ["alpha"], "failure": []}
 +    assert not container.load_lock.locked()
++
++
++def test_load_loras_replaces_existing_atomically_with_one_rebuild(
++    tmp_path, fake_lora, built, monkeypatch
++):
++    container = make_container()
++    old_gen = container.generator
++    old_adapter = FakeAdapter("alpha", 1.0, ["q_proj"])
++    container.loras = [LoadedLora(name="alpha", scaling=1.0, lora=old_adapter)]
++    monkeypatch.setattr(common_model, "container", container)
++
++    cancelled = []
++
++    class FakeJob:
++        async def cancel(self):
++            cancelled.append(True)
++            container.active_job_ids.clear()
++
++    container.active_job_ids["req-1"] = FakeJob()
++
++    result = asyncio.run(
++        common_model.load_loras(
++            tmp_path,
++            loras=[{"name": "beta", "scaling": 0.6}],
++            skip_wait=True,
++        )
++    )
++
++    assert result == {"success": ["beta"], "failure": []}
++    assert cancelled == [True]
++    assert old_adapter.unloads == 1
++    assert [(l.name, l.scaling) for l in container.get_loras()] == [("beta", 0.6)]
++    # Single generator rebuild for the entire swap
++    assert len(built) == 1
++    assert old_gen.closed
++    assert container.generator is built[0]
++    assert not container.load_lock.locked()
++
++
++@pytest.mark.parametrize(
++    "attribute, value",
++    [("use_tp", True), ("disk_cache_kwargs", {"disk_cache_dir": "/tmp/cache"})],
++)
++def test_incompatible_load_preserves_existing_loras(
++    tmp_path, fake_lora, built, monkeypatch, attribute, value
++):
++    container = make_container()
++    old_gen = container.generator
++    existing = FakeAdapter("alpha", 1.0, ["q_proj"])
++    container.loras = [LoadedLora(name="alpha", scaling=1.0, lora=existing)]
++    setattr(container, attribute, value)
++    monkeypatch.setattr(common_model, "container", container)
++
++    result = asyncio.run(common_model.load_loras(tmp_path, loras=[{"name": "beta"}]))
++
++    assert result == {"success": [], "failure": ["beta"]}
++    assert existing.unloads == 0
++    assert [l.name for l in container.get_loras()] == ["alpha"]
++    assert container.generator is old_gen
++    assert not old_gen.closed
++    assert built == []
++
++
++def test_all_failed_replacement_rebuilds_generator_after_clearing_previous(
++    tmp_path, fake_lora, built
++):
++    fake_lora.missing = {"gone"}
++    container = make_container()
++    old_gen = container.generator
++    existing = FakeAdapter("alpha", 1.0, ["q_proj"])
++    container.loras = [LoadedLora(name="alpha", scaling=1.0, lora=existing)]
++
++    result = asyncio.run(container.load_loras(tmp_path, loras=[{"name": "gone"}]))
++
++    assert result == {"success": [], "failure": ["gone"]}
++    assert existing.unloads == 1
++    assert container.get_loras() == []
++    # Previous adapted cache must still be dropped
++    assert len(built) == 1
++    assert old_gen.closed
++    assert container.generator is built[0]
++
++
++def test_path_traversal_and_absolute_paths_are_rejected(tmp_path, fake_lora, built):
++    container = make_container()
++    outside_abs = str((tmp_path.parent / "secret").resolve())
++
++    result = asyncio.run(
++        container.load_loras(
++            tmp_path,
++            loras=[
++                {"name": "../outside"},
++                {"name": "sub/../../outside"},
++                {"name": outside_abs},
++                {"name": "."},
++                {"name": "nested/good", "scaling": 0.75},
++            ],
++        )
++    )
++
++    assert result == {
++        "success": ["nested/good"],
++        "failure": ["../outside", "sub/../../outside", outside_abs, "."],
++    }
++    assert fake_lora.calls == [
++        (container.model, str((tmp_path / "nested" / "good").resolve()), 0.75)
++    ]
++    assert [(l.name, l.scaling) for l in container.get_loras()] == [("nested/good", 0.75)]
++    assert len(built) == 1
++
++
++def test_load_gen_attaches_initial_loras_before_warmup_and_generator(tmp_path, built, monkeypatch):
++    events = []
++
++    class OrderTrackingLoRA:
++        @staticmethod
++        def from_directory(model, directory, lora_scaling):
++            name = pathlib.PurePath(directory).name
++            events.append(f"lora:{name}:{lora_scaling}")
++            return FakeAdapter(name, lora_scaling, ["q_proj"])
++
++    monkeypatch.setattr(model_module, "LoRA", OrderTrackingLoRA)
++
++    container = make_container()
++    container.loaded = False
++    container.generator = None
++    container.warmup_enabled = True
++    container.lora_dir = tmp_path
++    container.initial_loras = [{"name": "alpha", "scaling": 0.5}]
++
++    def fake_load_model_sync(progress_callback=None):
++        events.append("load_model")
++        yield (1, 1)
++
++    async def fake_warmup_gen():
++        events.append("warmup")
++        yield (1, 1)
++
++    orig_create_gen = container.create_generator
++
++    async def tracking_create_gen(*args, **kwargs):
++        events.append("create_generator")
++        await orig_create_gen(*args, **kwargs)
++
++    container.load_model_sync = fake_load_model_sync
++    container.warmup_gen = fake_warmup_gen
++    container.create_generator = tracking_create_gen
++
++    async def run():
++        progress = []
++        async for item in container.load_gen():
++            progress.append(item)
++        return progress
++
++    progress = asyncio.run(run())
++
++    assert progress == [(1, 1), (1, 1)]
++    assert events == ["load_model", "lora:alpha:0.5", "warmup", "create_generator"]
++    assert [(l.name, l.scaling) for l in container.get_loras()] == [("alpha", 0.5)]
++    assert len(built) == 1
++    assert container.loaded
++
++
++def test_get_lora_list_handles_missing_dir_and_filters_peft_folders(tmp_path):
++    missing = tmp_path / "does_not_exist"
++    assert get_lora_list(missing).data == []
++
++    lora_root = tmp_path / "loras"
++    (lora_root / "flat_lora").mkdir(parents=True)
++    (lora_root / "flat_lora" / "adapter_config.json").write_text("{}")
++
++    (lora_root / "group" / "nested_lora").mkdir(parents=True)
++    (lora_root / "group" / "nested_lora" / "adapter_config.json").write_text("{}")
++    # Sub-checkpoints inside an adapter folder must not be listed separately
++    (lora_root / "group" / "nested_lora" / "checkpoint-100").mkdir(parents=True)
++    (lora_root / "group" / "nested_lora" / "checkpoint-100" / "adapter_config.json").write_text(
++        "{}"
++    )
++
++    # Non-PEFT folders and hidden folders are ignored
++    (lora_root / "notes").mkdir(parents=True)
++    (lora_root / "notes" / "readme.txt").write_text("hi")
++    (lora_root / ".hidden").mkdir(parents=True)
++    (lora_root / ".hidden" / "adapter_config.json").write_text("{}")
++
++    listed = get_lora_list(lora_root)
++    assert [card.id for card in listed.data] == ["flat_lora", "group/nested_lora"]
++
++
++def _make_peft_dir(root: pathlib.Path, rel: str):
++    path = root / rel
++    path.mkdir(parents=True, exist_ok=True)
++    (path / "adapter_config.json").write_text("{}")
++
++
++def test_lora_http_endpoints_and_status(tmp_path, fake_lora, built, monkeypatch):
++    container = make_container()
++    monkeypatch.setattr(common_model, "container", container)
++    monkeypatch.setattr(auth, "DISABLE_AUTH", True)
++
++    missing_dir = tmp_path / "missing_loras"
++    monkeypatch.setattr(config.lora, "lora_dir", str(missing_dir))
++    client = TestClient(setup_app())
++
++    # Missing lora_dir returns empty list cleanly (no 500)
++    resp = client.get("/v1/loras")
++    assert resp.status_code == 200
++    assert resp.json()["data"] == []
++
++    lora_root = tmp_path / "loras"
++    _make_peft_dir(lora_root, "alpha")
++    _make_peft_dir(lora_root, "group/beta")
++    monkeypatch.setattr(config.lora, "lora_dir", str(lora_root))
++
++    resp = client.get("/v1/loras")
++    assert resp.status_code == 200
++    assert [item["id"] for item in resp.json()["data"]] == ["alpha", "group/beta"]
++
++    # Load and inspect via /v1/lora and /v1/status
++    load_resp = client.post(
++        "/v1/lora/load",
++        json={"loras": [{"name": "alpha", "scaling": 0.8}]},
++    )
++    assert load_resp.status_code == 200
++    assert load_resp.json() == {"success": ["alpha"], "failure": []}
++
++    active_resp = client.get("/v1/lora")
++    assert active_resp.status_code == 200
++    assert [(i["id"], i["scaling"]) for i in active_resp.json()["data"]] == [("alpha", 0.8)]
++
++    status_resp = client.get("/v1/status")
++    assert status_resp.status_code == 200
++    assert status_resp.json()["loras"] == [{"name": "alpha", "scaling": 0.8}]
++
++    # Empty-body POST /v1/lora/unload stays backwards-compatible
++    unload_resp = client.post("/v1/lora/unload")
++    assert unload_resp.status_code == 200
++    assert client.get("/v1/status").json()["loras"] == []
++
++    # JSON body with skip_queue is forwarded to container.unload
++    seen_skip_wait = []
++    orig_unload = container.unload
++
++    async def spy_unload(*args, **kwargs):
++        seen_skip_wait.append(kwargs.get("skip_wait"))
++        return await orig_unload(*args, **kwargs)
++
++    container.unload = spy_unload
++    assert client.post("/v1/lora/unload", json={"skip_queue": True}).status_code == 200
++    assert seen_skip_wait == [True]
++
++
++def test_llama_lora_adapters_endpoints_and_permissions(tmp_path, fake_lora, built, monkeypatch):
++    lora_root = tmp_path / "loras"
++    _make_peft_dir(lora_root, "alpha")
++    _make_peft_dir(lora_root, "group/beta")
++
++    container = make_container()
++    monkeypatch.setattr(common_model, "container", container)
++    monkeypatch.setattr(config.lora, "lora_dir", str(lora_root))
++    monkeypatch.setattr(auth, "DISABLE_AUTH", False)
++    monkeypatch.setattr(auth, "AUTH_KEYS", auth.AuthKeys(api_key="api", admin_key="admin"))
++
++    client = TestClient(setup_app())
++    api_headers = {"Authorization": "Bearer api"}
++    admin_headers = {"Authorization": "Bearer admin"}
++
++    # Admin sees full deterministic catalog with scale 0.0
++    resp = client.get("/lora-adapters", headers=admin_headers)
++    assert resp.status_code == 200
++    assert resp.json() == [
++        {"id": 0, "path": "alpha", "scale": 0.0},
++        {"id": 1, "path": "group/beta", "scale": 0.0},
++    ]
++
++    # Non-admin only sees active adapters (none yet) and cannot POST
++    assert client.get("/lora-adapters", headers=api_headers).json() == []
++    assert client.post("/lora-adapters", headers=api_headers, json=[]).status_code == 401
++
++    # Enable adapter 1 by id
++    resp = client.post(
++        "/lora-adapters",
++        headers=admin_headers,
++        json=[{"id": 1, "scale": 0.75}],
++    )
++    assert resp.status_code == 200
++    assert resp.json() == [
++        {"id": 0, "path": "alpha", "scale": 0.0},
++        {"id": 1, "path": "group/beta", "scale": 0.75},
++    ]
++    assert client.get("/lora-adapters", headers=api_headers).json() == [
++        {"id": 0, "path": "group/beta", "scale": 0.75},
++    ]
++
++    # Stack both adapters atomically (one additional generator rebuild)
++    before_builds = len(built)
++    resp = client.post(
++        "/lora-adapters",
++        headers=admin_headers,
++        json=[{"id": 0, "scale": 1.0}, {"id": 1, "scale": 0.5}],
++    )
++    assert resp.status_code == 200
++    assert resp.json() == [
++        {"id": 0, "path": "alpha", "scale": 1.0},
++        {"id": 1, "path": "group/beta", "scale": 0.5},
++    ]
++    assert len(built) == before_builds + 1
++
++    # Scale 0.0 (or empty array) disables all adapters
++    resp = client.post(
++        "/lora-adapters",
++        headers=admin_headers,
++        json=[{"id": 0, "scale": 0.0}],
++    )
++    assert resp.status_code == 200
++    assert resp.json() == [
++        {"id": 0, "path": "alpha", "scale": 0.0},
++        {"id": 1, "path": "group/beta", "scale": 0.0},
++    ]
++    assert container.get_loras() == []
++
++    # Invalid adapter id returns 400
++    bad = client.post(
++        "/lora-adapters",
++        headers=admin_headers,
++        json=[{"id": 99, "scale": 1.0}],
++    )
++    assert bad.status_code == 400
+diff --git a/tests/test_stream_parser.py b/tests/test_stream_parser.py
+index abbe5f7..fb9f0f4 100644
+--- a/tests/test_stream_parser.py
++++ b/tests/test_stream_parser.py
+@@ -117,6 +117,32 @@ class TagStreamParserTests(unittest.TestCase):
+         self.assertEqual(out["content"], "sure ")
+         self.assertEqual(out["tool"], '[TOOL_CALLS][{"name": "f"}]')
+ 
++    def test_no_end_tag_tool_start_inside_reasoning_does_not_latch(self):
++        # Unclosed tool formats (tool_end=None, e.g. Mistral) must not enter
++        # tool mode inside reasoning, otherwise the closing reasoning tag and
++        # final answer are swallowed into the tool channel.
++        p = TagStreamParser(
++            reasoning_start="[THINK]",
++            reasoning_end="[/THINK]",
++            tool_start="[TOOL_CALLS]",
++            tool_end=None,
++            start_in_reasoning=False,
++            tool_calls_in_reasoning=True,
++        )
++        out = collect(
++            p,
++            [
++                "[THINK]The syntax is [TOOL_CALLS]name[ARGS]{...} but I can answer directly.",
++                "[/THINK]Hello world!",
++            ],
++        )
++        self.assertEqual(
++            out["reasoning"],
++            "The syntax is [TOOL_CALLS]name[ARGS]{...} but I can answer directly.",
++        )
++        self.assertEqual(out["content"], "Hello world!")
++        self.assertEqual(out["tool"], "")
++
+     def test_post_reasoning_whitespace_held_and_dropped(self):
+         p = qwen_parser(start_in_reasoning=True)
+         out = collect(p, ["think", "</think>", "\n\n  \n"])
+@@ -1028,3 +1054,76 @@ class Spark25ToolcallFormatTests(unittest.TestCase):
+             [(c.function.name, c.function.arguments) for c in calls],
+             [("add", '{"a": 2, "b": 3}'), ("get_weather", '{"city": "Tokyo"}')],
+         )
++
++
++class MistralToolcallFormatTests(unittest.TestCase):
++    def parse(self, text):
++        from endpoints.OAI.utils.toolcall_formats.mistral import parse_toolcalls
++
++        return parse_toolcalls(text)
++
++    def test_single_and_parallel_calls(self):
++        calls = self.parse(
++            '[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"}'
++            '[TOOL_CALLS]get_weather[ARGS]{"location": "Tokyo"}'
++        )
++        self.assertEqual(
++            [(c.function.name, c.function.arguments) for c in calls],
++            [
++                ("get_weather", '{"location": "Paris"}'),
++                ("get_weather", '{"location": "Tokyo"}'),
++            ],
++        )
++
++    def test_literal_tool_calls_marker_inside_json_string(self):
++        calls = self.parse('[TOOL_CALLS]echo[ARGS]{"text": "Use [TOOL_CALLS] syntax"}')
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0].function.name, "echo")
++        self.assertEqual(calls[0].function.arguments, '{"text": "Use [TOOL_CALLS] syntax"}')
++
++    def test_trailing_text_after_json(self):
++        calls = self.parse('[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"} Done!')
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0].function.name, "get_weather")
++        self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')
++
++    def test_optional_v11_call_id(self):
++        calls = self.parse('[TOOL_CALLS]get_weather[CALL_ID]abc123456[ARGS]{"location": "Paris"}')
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0].id, "abc123456")
++        self.assertEqual(calls[0].function.name, "get_weather")
++        self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')
++
++    def test_malformed_call_does_not_drop_subsequent_valid_call(self):
++        calls = self.parse(
++            '[TOOL_CALLS]broken[ARGS]{not json[TOOL_CALLS]ping[ARGS]{}'
++        )
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0].function.name, "ping")
++        self.assertEqual(calls[0].function.arguments, "{}")
++
++    def test_streamed_through_tag_parser(self):
++        from endpoints.OAI.utils.toolcall_formats.mistral import TOOLCALL_END, TOOLCALL_START
++
++        p = TagStreamParser(
++            reasoning_start="[THINK]",
++            reasoning_end="[/THINK]",
++            tool_start=TOOLCALL_START,
++            tool_end=TOOLCALL_END,
++            start_in_reasoning=False,
++            tool_calls_in_reasoning=True,
++        )
++        text = (
++            "[THINK]Format is [TOOL_CALLS]name[ARGS]{...}; calling weather.[/THINK]"
++            'Checking...[TOOL_CALLS]get_weather[ARGS]{"location": "Paris"}'
++        )
++        out = collect(p, [text[i : i + 5] for i in range(0, len(text), 5)])
++        self.assertEqual(
++            out["reasoning"],
++            "Format is [TOOL_CALLS]name[ARGS]{...}; calling weather.",
++        )
++        self.assertEqual(out["content"], "Checking...")
++        calls = self.parse(out["tool"])
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0].function.name, "get_weather")
++        self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')
+diff --git a/tests/test_template_vars.py b/tests/test_template_vars.py
+index c58dbee..b2c7411 100644
+--- a/tests/test_template_vars.py
++++ b/tests/test_template_vars.py
+@@ -166,6 +166,42 @@ class ResolveTemplateVarsTests(unittest.TestCase):
+         )
+         self.assertIs(out["preserve_thinking"], False)
+ 
++    def test_response_format_json_schema_unwrapped_for_template(self):
++        schema = {"type": "object", "properties": {"name": {"type": "string"}}}
++        out = resolve_template_vars(
++            request(
++                response_format={
++                    "type": "json_schema",
++                    "json_schema": {"name": "person", "schema": schema},
++                }
++            ),
++            container(),
++        )
++        self.assertEqual(out["json_schema"], schema)
++
++    def test_response_format_json_object_maps_to_object_schema(self):
++        out = resolve_template_vars(
++            request(response_format={"type": "json_object"}),
++            container(),
++        )
++        self.assertEqual(out["json_schema"], {"type": "object"})
++
++    def test_top_level_json_schema_mapped(self):
++        schema = {"type": "object", "properties": {"x": {"type": "integer"}}}
++        out = resolve_template_vars(request(json_schema=schema), container())
++        self.assertEqual(out["json_schema"], schema)
++
++    def test_template_vars_json_schema_beats_response_format(self):
++        override = {"type": "object", "properties": {"custom": {"type": "boolean"}}}
++        out = resolve_template_vars(
++            request(
++                response_format={"type": "json_object"},
++                template_vars={"json_schema": override},
++            ),
++            container(),
++        )
++        self.assertEqual(out["json_schema"], override)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_timings.py b/tests/test_timings.py
+index b5804c7..506cbf1 100644
+--- a/tests/test_timings.py
++++ b/tests/test_timings.py
+@@ -1,7 +1,14 @@
+ import json
+ import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, patch
+ 
++from common import model
++from endpoints.OAI.types.chat_completion import ChatCompletionRequest
+ from endpoints.OAI.types.common import Timings
++from endpoints.OAI.types.completion import CompletionRequest
++from endpoints.OAI.utils import chat_completion, completion
+ from endpoints.OAI.utils.chat_completion import (
+     _compose_response as compose_chat_response,
+ )
+@@ -284,6 +291,28 @@ class StreamAttachTests(unittest.TestCase):
+         self.assertNotIn("timings", data)
+         self.assertNotIn("timings", serialized)
+ 
++    def test_text_stream_chunk_uses_model_and_cmpl_id(self):
++        _, data, _, _ = compose_text_chunk("abc", generation(), "my-model", False)
++
++        self.assertEqual(data["model"], "my-model")
++        self.assertNotIn("model_name", data)
++        self.assertTrue(data["id"].startswith("cmpl-"))
++
++    def test_text_usage_chunk_uses_model_and_cmpl_id(self):
++        usage = get_usage_stats(generation())
++
++        _, data = compose_text_usage_chunk("abc", usage, 0, "stop", "my-model")
++
++        self.assertEqual(data["model"], "my-model")
++        self.assertNotIn("model_name", data)
++        self.assertTrue(data["id"].startswith("cmpl-"))
++
++    def test_chat_response_uses_chatcmpl_id(self):
++        response = compose_chat_response("abc", [generation()], "my-model", True)
++
++        self.assertEqual(response.model, "my-model")
++        self.assertEqual(response.id, "chatcmpl-abc")
++
+     def test_stream_chunk_draft_keys_follow_the_timings_object(self):
+         chunk = generation()
+         del chunk["draft_accept"]
+@@ -295,5 +324,55 @@ class StreamAttachTests(unittest.TestCase):
+         self.assertNotIn("draft_n_accepted", data["timings"])
+ 
+ 
++class StreamUsageFinishTests(unittest.IsolatedAsyncioTestCase):
++    async def finish_choice(self, chat, **finish):
++        async def stream_generate(*args, **kwargs):
++            yield {"text": "Hello!", "token_ids": [1]}
++            yield generation(text="", **finish)
++
++        container = SimpleNamespace(
++            stream_generate=stream_generate,
++            harmony=False,
++            muse_glimmer=False,
++            inkling=False,
++            reasoning=False,
++            tool_format="qwen3_coder",
++            tool_calls_in_reasoning=False,
++            reasoning_budget_tokens=None,
++            reasoning_budget_message=None,
++        )
++        opts = {"stream": True, "stream_options": {"include_usage": True}}
++        request = SimpleNamespace(state=SimpleNamespace(id="test"))
++        args = (request, Path("model"), AsyncMock())
++        if chat:
++            data = ChatCompletionRequest(messages=[{"role": "user", "content": "Hi"}], **opts)
++            stream = chat_completion.stream_generate_chat_completion("Hi", None, data, *args)
++        else:
++            data = CompletionRequest(prompt="Hi", **opts)
++            stream = completion.stream_generate_completion("Hi", data, *args)
++
++        with patch.object(model, "container", container):
++            chunks = [json.loads(chunk) async for chunk in stream if chunk != "[DONE]"]
++
++        self.assertIn("usage", chunks[-1])
++        self.assertIn("timings", chunks[-1])
++        return chunks[-1]["choices"][0]
++
++    async def test_chat_usage_chunk_keeps_loop_reason(self):
++        choice = await self.finish_choice(
++            chat=True, finish_reason="repetition", eos_reason="loop_detected"
++        )
++        self.assertEqual(choice["finish_reason"], "repetition")
++        self.assertEqual(choice["eos_reason"], "loop_detected")
++
++    async def test_text_usage_chunk_keeps_stop_token(self):
++        choice = await self.finish_choice(
++            chat=False, eos_reason="stop_token", stop_str="<|im_end|>"
++        )
++        self.assertEqual(choice["finish_reason"], "stop")
++        self.assertEqual(choice["eos_reason"], "stop_token")
++        self.assertEqual(choice["stop_str"], "<|im_end|>")
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_tool_delta_streaming.py b/tests/test_tool_delta_streaming.py
+index 6502879..111b4a8 100644
+--- a/tests/test_tool_delta_streaming.py
++++ b/tests/test_tool_delta_streaming.py
+@@ -46,7 +46,7 @@ def pieces(text, n=5):
+     return [text[i : i + n] for i in range(0, len(text), n)]
+ 
+ 
+-def make_mc(chunks, **overrides):
++def make_mc(chunks, finish_reason="stop", eos_reason="eot", **overrides):
+     mc = SimpleNamespace(
+         harmony=False,
+         muse_glimmer=False,
+@@ -63,7 +63,7 @@ def make_mc(chunks, **overrides):
+     async def stream_generate(*args, **kwargs):
+         for chunk in chunks:
+             yield {"text": chunk, "token_ids": [1] * max(1, len(chunk) // 4)}
+-        yield {"text": "", "finish_reason": "stop", "eos_reason": "eot"}
++        yield {"text": "", "finish_reason": finish_reason, "eos_reason": eos_reason}
+ 
+     mc.stream_generate = stream_generate
+     mc.constrain_generation_output = lambda *a, **k: False
+@@ -142,6 +142,25 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
+         self.assertEqual(final["finish_reason"], "tool_calls")
+         self.assertEqual(final["delta_tool_calls"], "")
+ 
++    async def test_interrupted_tool_call_keeps_backend_finish_reason(self):
++        # Stop inside the argument, after the client has received tool deltas.
++        chunks = pieces(tool_text().split(CITY)[0] + "Amsterdam")
++        for reason, eos in (
++            ("length", "max_new_tokens"),
++            ("abort", "cancelled"),
++            ("repetition", "loop_detected"),
++        ):
++            mc = make_mc(chunks, finish_reason=reason, eos_reason=eos)
++            with self.subTest(reason=reason, streaming=True):
++                frames, _ = await run_collector(mc, make_request())
++                self.assertTrue(any(f.get("delta_tool_calls") for f in frames[:-1]))
++                self.assertEqual(frames[-1]["finish_reason"], reason)
++
++            with self.subTest(reason=reason, streaming=False):
++                _, result = await run_collector(mc, make_request(), streaming=False)
++                self.assertEqual(result["finish_reason"], reason)
++                self.assertFalse(result["tool_calls"])
++
+     async def test_fallback_when_streamer_emits_nothing(self):
+         # tool-channel text without any function block: full_tool is
+         # non-empty but the streamer produces no fragments, so the
+diff --git a/tests/test_tool_param_types.py b/tests/test_tool_param_types.py
+index 4b35125..c8350f4 100644
+--- a/tests/test_tool_param_types.py
++++ b/tests/test_tool_param_types.py
+@@ -226,6 +226,64 @@ class TypedStreamingTests(unittest.TestCase):
+         self.assertEqual(json.loads(call.function.arguments), expected)
+         self.assertEqual(json.loads(assembled[0]["args"]), expected)
+ 
++    def test_nullable_types_apply_to_parsed_and_streamed_parameters(self):
++        """An Optional field adds "null" to its type (Pydantic's anyOf, strict-mode type
++        lists); the value is still typed by the one type that is left."""
++
++        function = {
++            "name": "save",
++            "parameters": {
++                "type": "object",
++                "properties": {
++                    "content": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
++                    "code": {"type": ["string", "null"]},
++                    "exact": {"oneOf": [{"type": "boolean"}, {"type": "null"}]},
++                    "limit": {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]},
++                    "ref": {"anyOf": [{"$ref": "#/$defs/Ref"}, {"type": "null"}]},
++                    "nothing": {"type": ["null"]},
++                },
++            },
++        }
++        types = param_types_from_tools([ToolSpec(type="function", function=function)])
++        self.assertEqual(
++            types["save"],
++            {
++                "content": "string",
++                "code": "string",
++                "exact": "boolean",
++                "limit": None,
++                "ref": None,
++                "nothing": None,
++            },
++        )
++
++        package_json = '{"name": "demo", "private": true}'
++        params = [
++            ("content", package_json),
++            ("code", "12345"),
++            ("exact", "True"),
++            ("limit", "5"),
++        ]
++        text = qwen_call("save", params)
++        expected = {"content": package_json, "code": "12345", "exact": True, "limit": 5}
++        (call,) = qwen3_coder.parse_toolcalls(text, param_types=types)
++        _, _, assembled = stream(text, types, n=1)
++        self.assertEqual(json.loads(call.function.arguments), expected)
++        self.assertEqual(json.loads(assembled[0]["args"]), expected)
++
++        # Leading indentation of a nullable string is kept, as for a plain string
++        for content in WHITESPACE_VALUES:
++            with self.subTest(content=content):
++                text = qwen_call("save", [("content", content)])
++                (call,) = qwen3_coder.parse_toolcalls(text, param_types=types)
++                self.assertEqual(json.loads(call.function.arguments), {"content": content})
++                glm = (
++                    f"{LT}tool_call{GT}save{LT}arg_key{GT}content{LT}/arg_key{GT}"
++                    f"{LT}arg_value{GT}{content}{LT}/arg_value{GT}{LT}/tool_call{GT}"
++                )
++                (call,) = glm4_5.parse_toolcalls(glm, param_types=types)
++                self.assertEqual(json.loads(call.function.arguments), {"content": content})
++
+     def test_declared_string_streams_from_the_first_character(self):
+         content = "2024 report\n- first\n- second\n" + "x" * 200
+         text = qwen_call("write_file", [("path", "123"), ("content", content)])
+diff --git a/tests/test_tool_spec_defaults.py b/tests/test_tool_spec_defaults.py
+index a4535ac..cdff1bc 100644
+--- a/tests/test_tool_spec_defaults.py
++++ b/tests/test_tool_spec_defaults.py
+@@ -28,3 +28,5 @@ def test_tool_without_parameters_is_accepted():
+     # Defaults are per instance, not shared
+     dumped[0]["function"]["parameters"]["properties"]["x"] = 1
+     assert "x" not in dumped[1]["function"]["parameters"]["properties"]
++    # Key order matches OpenAI and mistral-common ("type" before "function")
++    assert list(dumped[0].keys()) == ["type", "function"]
+diff --git a/tests/test_usage_stats.py b/tests/test_usage_stats.py
+index 0130b4f..d3f16d8 100644
+--- a/tests/test_usage_stats.py
++++ b/tests/test_usage_stats.py
+@@ -6,6 +6,7 @@ from endpoints.OAI.types.common import (
+     UsageStats,
+ )
+ from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_usage_stats
++from endpoints.OAI.utils.completion import _compose_response
+ 
+ 
+ def generation(**overrides):
+@@ -127,6 +128,106 @@ class AggregateUsageStatsTests(unittest.TestCase):
+ 
+         self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 0)
+ 
++    def test_two_prompts_count_each_prompt_once(self):
++        stats = [
++            get_usage_stats(generation()),
++            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0, gen_tokens=20)),
++        ]
++
++        aggregated = aggregate_usage_stats(stats, [0, 1])
++
++        self.assertEqual(aggregated.prompt_tokens, 1400)
++        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
++        self.assertEqual(aggregated.completion_tokens, 70)
++        self.assertEqual(aggregated.total_tokens, 1470)
++        self.assertAlmostEqual(aggregated.prompt_time, 0.12)
++        # Only the 500 uncached prompt tokens (100 + 400) were prefilled in 0.12 s
++        self.assertEqual(aggregated.prompt_tokens_per_sec, round(500 / 0.12, 2))
++
++    def test_single_prompt_with_n_2_preserves_prompt_throughput(self):
++        stats = [
++            get_usage_stats(generation()),
++            get_usage_stats(generation(cached_tokens=0)),
++        ]
++
++        aggregated = aggregate_usage_stats(stats, [0, 0])
++
++        self.assertEqual(aggregated.prompt_tokens, 1000)
++        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
++        self.assertEqual(aggregated.prompt_tokens_per_sec, 1666.67)
++
++    def test_two_prompts_with_zero_prompt_time_report_indeterminate(self):
++        stats = [
++            get_usage_stats(generation(prompt_time=0.0, prompt_tokens_per_sec="Indeterminate")),
++            get_usage_stats(
++                generation(
++                    prompt_tokens=400,
++                    cached_tokens=400,
++                    prompt_time=0.0,
++                    prompt_tokens_per_sec="Indeterminate",
++                )
++            ),
++        ]
++
++        aggregated = aggregate_usage_stats(stats, [0, 1])
++
++        self.assertEqual(aggregated.prompt_time, 0.0)
++        self.assertEqual(aggregated.prompt_tokens_per_sec, "Indeterminate")
++
++    def test_two_prompts_with_n_2_count_each_prompt_once(self):
++        stats = [
++            get_usage_stats(generation()),
++            get_usage_stats(generation(cached_tokens=0)),
++            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
++            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
++        ]
++
++        aggregated = aggregate_usage_stats(stats, [0, 0, 1, 1])
++
++        self.assertEqual(aggregated.prompt_tokens, 1400)
++        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
++        self.assertEqual(aggregated.completion_tokens, 200)
++        self.assertEqual(aggregated.total_tokens, 1600)
++
++    def test_groups_follow_finish_order(self):
++        stats = [
++            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
++            get_usage_stats(generation()),
++            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
++            get_usage_stats(generation()),
++        ]
++
++        aggregated = aggregate_usage_stats(stats, [1, 0, 1, 0])
++
++        self.assertEqual(aggregated.prompt_tokens, 1400)
++
++    def test_without_groups_the_first_entry_supplies_the_prompt(self):
++        stats = [
++            get_usage_stats(generation()),
++            get_usage_stats(generation(prompt_tokens=400, cached_tokens=0)),
++        ]
++
++        aggregated = aggregate_usage_stats(stats)
++
++        self.assertEqual(aggregated.prompt_tokens, 1000)
++        self.assertEqual(aggregated.prompt_tokens_details.cached_tokens, 900)
++
++    def test_completion_response_counts_every_batch_prompt(self):
++        response = _compose_response(
++            "req",
++            [
++                {"index": 0, "content": "a", **generation()},
++                {"index": 1, "content": "b", **generation(prompt_tokens=400, cached_tokens=0)},
++            ],
++            "model-x",
++            True,
++            1,
++        )
++
++        self.assertEqual(response.usage.prompt_tokens, 1400)
++        self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 900)
++        self.assertEqual(response.usage.total_tokens, 1500)
++
+ 
+ class UsageStatsSerializationTests(unittest.TestCase):
+     def test_draft_and_cache_fields_serialize_under_their_openai_style_names(self):
 diff --git a/tests/test_vision_batch_and_stable_id.py b/tests/test_vision_batch_and_stable_id.py
 new file mode 100644
 index 0000000..1456c11
