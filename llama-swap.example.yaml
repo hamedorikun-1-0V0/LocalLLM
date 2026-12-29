@@ -2,8 +2,8 @@
 # 各档的 split / 锁页 / KV 页数是按 RTX 4070 Ti 12GB + 32GB 内存调的，别的机器需要自己调整。
 # EXL3_DRAFT_PROPOSAL_HEAD 若指向的 65K 4-bit 提案头文件不存在，引擎会自动平滑回退到目标模型 lm_head。
 # DFlash2 档位默认指向 v0.3.4/v0.3.5 附带的 Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw；若继续沿用旧版 V2，直接修改 --draft-model-name 即可。
-# v0.3.5～v0.3.7 全档默认开启 EXL3_ASYNC_THREAD=1（Windows WDDM 混合异步预填与取消清理卸载），
-# 随 EXL3_RELAY_CACHE=1 自动启用 TabbyAPI F3 256-tok 系统提示词页边界对齐；v0.3.7 默认启用层优先多块预填、并发公平调度、EXL3_RAM_HEADROOM_MIB 物理内存守门、ParametricSAM、R5 末条消息 GDN 检查点、R6 缩池与 M<=16 Split-K EXL3 GEMM 自动调优；高速锁页档在 PCIe 4.0 x16 下推荐 EXL3_MOE_PROMOTE_MAX_BUDGET=16，旗舰档推荐 split=165 + EXL3_MOE_DECODE_BOOST_SLOTS=16。
+# v0.3.5～v0.3.8 全档默认开启 EXL3_ASYNC_THREAD=1（Windows WDDM 混合异步预填与取消清理卸载），
+# 随 EXL3_RELAY_CACHE=1 自动启用 TabbyAPI F3 256-tok 系统提示词页边界对齐；v0.3.8 在 v0.3.7 基础上新增 Wave-11 逐专家混 K（EXL3-KFC）全速引擎（单核 7 档合一 dp4a + 多流 CUDA Graph DAG + 半比特 AVX-VNNI/Split-K + Shadow 零 D2H 影子动态换槽 + 零重录 BOOST-03 + 变长 INT8 预填去碎片）、PEFT 3D 路由专家输出空间投影 LoRA 折叠，以及 TabbyAPI 合并故障热修。高速锁页档在 PCIe 4.0 x16 下推荐 EXL3_MOE_PROMOTE_MAX_BUDGET=16，旗舰 4.22bpw 档推荐 split=165 + EXL3_MOE_DECODE_BOOST_SLOTS=16，EXL3-KFC-3.50bpw 混 K 档推荐 split=148 + EXL3_MOE_MIXED_DYN_SLOTS=48 + EXL3_MOE_DECODE_BOOST_SLOTS=12。
 #
 # llama-swap configuration for local Qwen4-35B-N20B-A3B Unbound v1.4 (EXL3)
 # Default state on startup: NO model loaded (0 MB VRAM, 0 MB model RAM)
@@ -228,6 +228,251 @@ models:
       --port ${PORT}
       --disable-auth true
       --cpu-moe-split-experts 165
+      --cpu-moe-pinned-arena true
+      --draft-mode model
+      --draft-model-dir D:\LocalLLM\models
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
+      --draft-num-tokens 8
+      --dynamic-draft true
+      --draft-confidence 0.4
+    cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
+
+  "qwen4-dflash-kfc":
+    name: "Qwen4-35B EXL3-KFC-3.50 (256K + DFlash2-V3 混K满血档 · 108+12弹性GPU席)"
+    description: "v0.3.8 Wave-11 混K满血旗舰档 (EXL3-KFC-3.50bpw，锁页内存仅 ~6.95G 较 4.22bpw 省 ~3.8G)：单核 7 档合一 dp4a + 多流 CUDA Graph DAG + 半比特 AVX-VNNI/Split-K + Shadow 零 D2H 影子动态换槽 (60 钉死 + 48 动态槽) + BOOST-03 零重录弹性热槽 (最多补至 120 席) + 变长 INT8 预填去碎片 (16K 3413 tok/s) + 256K QSA 8,6 KV + Vision 按需懒加载 + DFlash2-CN-V3 + 65K 提案头 + split=148"
+    aliases:
+      - "Qwen4-35B-A3B-EXL3-KFC-3.50bpw"
+      - "qwen4-kfc"
+    useModelName: "Qwen4-35B-A3B-EXL3-KFC-3.50bpw"
+    proxy: "http://127.0.0.1:${PORT}"
+    checkEndpoint: "/health"
+    ttl: 600
+    env:
+      - "PYTHONUTF8=1"
+      - "PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync"
+      - "EXL3_QC_STAGING=0"
+      - "EXL3_HC_FOLD=1"
+      - "EXL3_GR_WEIGHT_QUANT=fp8"
+      - "EXL3_MOE_INPROCESS=1"
+      - "EXL3_MOE_MEMOPS=0"
+      - "EXL3_MOE_POOL_SPIN_US=1000"
+      - "EXL3_MOE_SHARED_STREAM=0"
+      - "EXL3_MOE_RAM_BUDGET_MB=0"
+      - "EXL3_MOE_PINNED_ARENA=1"
+      - "EXL3_MOE_PINNED_MAX_MIB=11264"
+      - "EXL3_RAM_HEADROOM_MIB=2560"
+      - "EXL3_MOE_RAW_ELASTIC=1"
+      - "EXL3_MOE_HOST_CORES=2"
+      - "EXL3_HOST_MEM_RESERVE_MB=0"
+      - "EXL3_MOE_CPU_SWAP=1"
+      - "EXL3_MOE_CPU_PROMOTE=2"
+      - "EXL3_MOE_MIXED_DYN_SLOTS=48"
+      - "EXL3_MOE_MIXED_PREFILL_DEFRAG=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
+      - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
+      - "EXL3_MOE_PROMOTE_MAX_BUDGET=16"
+      - "EXL3_MOE_STREAM_MIN_ROWS=96"
+      - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
+      - "EXL3_MOE_CPU_VNNI_PAIR=1"
+      - "EXL3_MOE_CPU_VNNI_PREFETCH=1"
+      - "EXL3_MOE_CPU_JOIN=1"
+      - "EXL3_MOE_COLD_BOUND_REFS=1"
+      - "EXL3_STLOADER_NOBUF=1"
+      - "EXL3_QSA_KV_SYSMEM=1"
+      - "EXL3_QSA_HOT_PAGES=64"
+      - "EXL3_QSA_SINK_PAGES=12"
+      - "EXL3_QSA_WARM_BUDGET=8"
+      - "EXL3_QSA_LAZY_RAM=1"
+      - "EXL3_QSA_LAZY_INIT_PAGES=16"
+      - "EXL3_QSA_LAZY_POOLED=1"
+      - "EXL3_QSA_LAZY_POOLED_INIT_PAGES=64"
+      - "EXL3_QSA_LAZY_SOFT_PAGES=384"
+      - "EXL3_NGRAM_CACHE_MB=276"
+      - "EXL3_DFLASH2_HOST_CB=1"
+      - "EXL3_DFLASH2_GRAPH=1"
+      - "EXL3_MOE_FUSED_ROUTE_ISSUE=1"
+      - "EXL3_MOE_DECODE_GRAPH=1"
+      - "EXL3_ADAPTIVE_DRAFT=0.3"
+      - "EXL3_DRAFT_POLICY=2"
+      - "EXL3_DSPARK_RHO=1"
+      - "EXL3_SWIFTSPEC_KV=1"
+      - "EXL3_DFLASH2_SLICE_HEAD=1"
+      - "EXL3_DRAFT_PROPOSAL_HEAD=D:\\LocalLLM\\models\\Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors"
+      - "EXL3_QSA_VEGAS=1"
+      - "EXL3_QSA_BULK_STAGE_MAX_PAGES=2048"
+      - "EXL3_PREFILL_BOOST_CHUNK=8192"
+      - "EXL3_PREFILL_ELASTIC_JUMBO=1"
+      - "EXL3_MOE_BUFFERED_RECLAIM=1"
+      - "EXL3_PREFILL_ELASTIC_MIN_TOKENS=49152"
+      - "EXL3_PREFILL_ELASTIC_LEND_MB=2560"
+      - "EXL3_PREFILL_ELASTIC_MIN_KEEP=8"
+      - "EXL3_PREFILL_ELASTIC_CHUNK=16384"
+      - "EXL3_PREFILL_ELASTIC_INT8=1"
+      - "EXL3_PREFILL_ELASTIC_PREDEQ_PAGES=2048"
+      - "EXL3_PREFILL_SUB_CHUNK=16384"
+      - "EXL3_INT8_PREFILL_MAX_K=5"
+      - "EXL3_RELAY_CACHE=1"
+      - "EXL3_RELAY_BRIDGE_TOKENS=512"
+      - "EXL3_RELAY_MIN_SAVED_PAGES=16"
+      - "EXL3_PREFILL_TRIM_MB=128"
+      - "EXL3_AUTOSPLIT_TRIM=1"
+      - "EXL3_PLE_FAST=1"
+      - "EXL3_MAX_COUPLING=1"
+      - "EXL3_MOE_INT8_PREFILL=1"
+      - "EXL3_SESSION_SAM=1"
+      - "EXL3_HYBRID_MATCH_MIN=6"
+      - "EXL3_BURST_EDIT=1"
+      - "EXL3_HYBRID_AGREE_K=4"
+      - "EXL3_BURST_SKIP_DRAFT=1"
+      - "EXL3_DRAFT_CTX_RING=1"
+      - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
+      - "EXL3_MOE_WDDM_FLUSH=1"
+      - "EXL3_RELEASE_VRAM_COMMIT=1"
+      - "EXL3_WDDM_PAST_BUDGET=1"
+      - "EXL3_MOE_DECODE_BOOST_SLOTS=12"
+      - "EXL3_WDDM_RESERVE_VRAM=1"
+      - "EXL3_WDDM_MIN_NVML_FREE_MB=128"
+      - "EXL3_WDDM_MAX_PAST_BUDGET_MB=640"
+      - "EXL3_AUTOSPLIT_MARGIN_MB=128"
+      - "EXL3_REPO_SAM_DIRS=D:\\LocalLLM\\src\\exllamav3\\exllamav3"
+      - "EXL3_CPU_CACHE_PAGEABLE=auto"
+      - "EXL3_VISION_LAZY_LOAD=1"
+      - "EXL3_VISION_LAZY_UNLOAD=1"
+      - "EXL3_VISION_ELASTIC_MIN_FREE_MB=900"
+      - "EXL3_VISION_ELASTIC_LEND_MB=960"
+      - "EXL3_WARM_START_FILE=D:\\LocalLLM\\warm_start_prompts.json"
+      - "EXL3_EXPERT_STATS_DIR=D:\\LocalLLM\\expert_stats\\expert_stats_code"
+    cmd: |
+      D:\LocalLLM\.venv\Scripts\python.exe
+      D:\LocalLLM\run_tabby_managed.py
+      --host 127.0.0.1
+      --port ${PORT}
+      --disable-auth true
+      --model-name Qwen4-35B-A3B-EXL3-KFC-3.50bpw
+      --cpu-moe-split-experts 148
+      --cpu-moe-pinned-arena true
+      --draft-mode model
+      --draft-model-dir D:\LocalLLM\models
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
+      --draft-num-tokens 8
+      --dynamic-draft true
+      --draft-confidence 0.4
+    cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
+
+  "qwen4-dflash-kfc-lora":
+    name: "Qwen4-35B EXL3-KFC-3.50 (256K + DFlash2-V3 + 热插拔LoRA专档 · 0磁盘缓存冲突)"
+    description: "v0.3.8 Wave-11 混K热插拔LoRA专档（与 qwen4-dflash-kfc 同内核参数，按 TabbyAPI 安全守卫传 --disk-cache-dir= 关闭磁盘缓存，支持在 WebUI 或 /v1/lora/load 毫秒级热挂/热卸 PEFT 3D 路由专家输出投影 LoRA，延迟税仅 ~0.11 ms/tok、0 Graph 重录）"
+    aliases:
+      - "qwen4-kfc-lora"
+    useModelName: "Qwen4-35B-A3B-EXL3-KFC-3.50bpw"
+    proxy: "http://127.0.0.1:${PORT}"
+    checkEndpoint: "/health"
+    ttl: 600
+    env:
+      - "PYTHONUTF8=1"
+      - "PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync"
+      - "EXL3_QC_STAGING=0"
+      - "EXL3_HC_FOLD=1"
+      - "EXL3_GR_WEIGHT_QUANT=fp8"
+      - "EXL3_MOE_INPROCESS=1"
+      - "EXL3_MOE_MEMOPS=0"
+      - "EXL3_MOE_POOL_SPIN_US=1000"
+      - "EXL3_MOE_SHARED_STREAM=0"
+      - "EXL3_MOE_RAM_BUDGET_MB=0"
+      - "EXL3_MOE_PINNED_ARENA=1"
+      - "EXL3_MOE_PINNED_MAX_MIB=11264"
+      - "EXL3_RAM_HEADROOM_MIB=2560"
+      - "EXL3_MOE_RAW_ELASTIC=1"
+      - "EXL3_MOE_HOST_CORES=2"
+      - "EXL3_HOST_MEM_RESERVE_MB=0"
+      - "EXL3_MOE_CPU_SWAP=1"
+      - "EXL3_MOE_CPU_PROMOTE=2"
+      - "EXL3_MOE_MIXED_DYN_SLOTS=48"
+      - "EXL3_MOE_MIXED_PREFILL_DEFRAG=1"
+      - "EXL3_MOE_PROMOTE_STAGGER=0"
+      - "EXL3_MOE_PROMOTE_ADAPTIVE=1"
+      - "EXL3_MOE_PROMOTE_MAX_BUDGET=16"
+      - "EXL3_MOE_STREAM_MIN_ROWS=96"
+      - "EXL3_MOE_CPU_TIER=avx_vnni_sk"
+      - "EXL3_MOE_CPU_VNNI_PAIR=1"
+      - "EXL3_MOE_CPU_VNNI_PREFETCH=1"
+      - "EXL3_MOE_CPU_JOIN=1"
+      - "EXL3_MOE_COLD_BOUND_REFS=1"
+      - "EXL3_STLOADER_NOBUF=1"
+      - "EXL3_QSA_KV_SYSMEM=1"
+      - "EXL3_QSA_HOT_PAGES=64"
+      - "EXL3_QSA_SINK_PAGES=12"
+      - "EXL3_QSA_WARM_BUDGET=8"
+      - "EXL3_QSA_LAZY_RAM=1"
+      - "EXL3_QSA_LAZY_INIT_PAGES=16"
+      - "EXL3_QSA_LAZY_POOLED=1"
+      - "EXL3_QSA_LAZY_POOLED_INIT_PAGES=64"
+      - "EXL3_QSA_LAZY_SOFT_PAGES=384"
+      - "EXL3_NGRAM_CACHE_MB=276"
+      - "EXL3_DFLASH2_HOST_CB=1"
+      - "EXL3_DFLASH2_GRAPH=1"
+      - "EXL3_MOE_FUSED_ROUTE_ISSUE=1"
+      - "EXL3_MOE_DECODE_GRAPH=1"
+      - "EXL3_ADAPTIVE_DRAFT=0.3"
+      - "EXL3_DRAFT_POLICY=2"
+      - "EXL3_DSPARK_RHO=1"
+      - "EXL3_SWIFTSPEC_KV=1"
+      - "EXL3_DFLASH2_SLICE_HEAD=1"
+      - "EXL3_DRAFT_PROPOSAL_HEAD=D:\\LocalLLM\\models\\Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors"
+      - "EXL3_QSA_VEGAS=1"
+      - "EXL3_QSA_BULK_STAGE_MAX_PAGES=2048"
+      - "EXL3_PREFILL_BOOST_CHUNK=8192"
+      - "EXL3_PREFILL_ELASTIC_JUMBO=1"
+      - "EXL3_MOE_BUFFERED_RECLAIM=1"
+      - "EXL3_PREFILL_ELASTIC_MIN_TOKENS=49152"
+      - "EXL3_PREFILL_ELASTIC_LEND_MB=2560"
+      - "EXL3_PREFILL_ELASTIC_MIN_KEEP=8"
+      - "EXL3_PREFILL_ELASTIC_CHUNK=16384"
+      - "EXL3_PREFILL_ELASTIC_INT8=1"
+      - "EXL3_PREFILL_ELASTIC_PREDEQ_PAGES=2048"
+      - "EXL3_PREFILL_SUB_CHUNK=16384"
+      - "EXL3_INT8_PREFILL_MAX_K=5"
+      - "EXL3_RELAY_CACHE=1"
+      - "EXL3_RELAY_BRIDGE_TOKENS=512"
+      - "EXL3_RELAY_MIN_SAVED_PAGES=16"
+      - "EXL3_PREFILL_TRIM_MB=128"
+      - "EXL3_AUTOSPLIT_TRIM=1"
+      - "EXL3_PLE_FAST=1"
+      - "EXL3_MAX_COUPLING=1"
+      - "EXL3_MOE_INT8_PREFILL=1"
+      - "EXL3_SESSION_SAM=1"
+      - "EXL3_HYBRID_MATCH_MIN=6"
+      - "EXL3_BURST_EDIT=1"
+      - "EXL3_HYBRID_AGREE_K=4"
+      - "EXL3_BURST_SKIP_DRAFT=1"
+      - "EXL3_DRAFT_CTX_RING=1"
+      - "EXL3_WIN_DISABLE_POWER_THROTTLING=1"
+      - "EXL3_ASYNC_THREAD=1"
+      - "EXL3_MOE_WDDM_FLUSH=1"
+      - "EXL3_RELEASE_VRAM_COMMIT=1"
+      - "EXL3_WDDM_PAST_BUDGET=1"
+      - "EXL3_MOE_DECODE_BOOST_SLOTS=12"
+      - "EXL3_WDDM_RESERVE_VRAM=1"
+      - "EXL3_WDDM_MIN_NVML_FREE_MB=128"
+      - "EXL3_WDDM_MAX_PAST_BUDGET_MB=640"
+      - "EXL3_AUTOSPLIT_MARGIN_MB=128"
+      - "EXL3_REPO_SAM_DIRS=D:\\LocalLLM\\src\\exllamav3\\exllamav3"
+      - "EXL3_CPU_CACHE_PAGEABLE=auto"
+      - "EXL3_VISION_LAZY_LOAD=1"
+      - "EXL3_VISION_LAZY_UNLOAD=1"
+      - "EXL3_VISION_ELASTIC_MIN_FREE_MB=900"
+      - "EXL3_VISION_ELASTIC_LEND_MB=960"
+      - "EXL3_EXPERT_STATS_DIR=D:\\LocalLLM\\expert_stats\\expert_stats_code"
+    cmd: |
+      D:\LocalLLM\.venv\Scripts\python.exe
+      D:\LocalLLM\run_tabby_managed.py
+      --host 127.0.0.1
+      --port ${PORT}
+      --disable-auth true
+      --model-name Qwen4-35B-A3B-EXL3-KFC-3.50bpw
+      --disk-cache-dir=
+      --cpu-moe-split-experts 148
       --cpu-moe-pinned-arena true
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
