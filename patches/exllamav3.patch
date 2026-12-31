@@ -10408,10 +10408,39 @@ index 08bc9367..0a315a28 100644
      p.rows = slot;
  }
 diff --git a/exllamav3/exllamav3_ext/cublas_handle.cuh b/exllamav3/exllamav3_ext/cublas_handle.cuh
-index be2c3132..3b87f7ea 100644
+index be2c3132..6ab9a458 100644
 --- a/exllamav3/exllamav3_ext/cublas_handle.cuh
 +++ b/exllamav3/exllamav3_ext/cublas_handle.cuh
-@@ -27,6 +27,6 @@ inline cublasHandle_t exl3_cublas_handle(cudaStream_t stream)
+@@ -4,6 +4,7 @@
+ #include <ATen/Context.h>
+ #include <ATen/cuda/CUDAContext.h>
+ #include <ATen/cuda/Exceptions.h>
++#include <c10/cuda/CUDAStream.h>
+ #include "quant/exl3_devctx.cuh"
+ 
+ // Bind this thread/device handle to ExLlama's persistent workspace.
+@@ -12,9 +13,17 @@
+ inline cublasHandle_t exl3_cublas_handle(cudaStream_t stream)
+ {
+ #if defined(USE_ROCM) || TORCH_VERSION_MAJOR != 2 || TORCH_VERSION_MINOR < 12 || TORCH_VERSION_MINOR > 14
+-    // Preserve backend math/atomics setup. This may reserve a redundant Torch
+-    // workspace on CUDA, but does not require new ATen APIs.
+-    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
++    // Query the handle on the default stream so PyTorch <2.12 does not lazily cudaMallocAsync a
++    // redundant per-stream workspace when called on an aux or transient capture stream (which
++    // would otherwise record an unfreed MemAlloc node inside CUDA Graph capture). We bind the
++    // real stream and ExLlama's persistent DevCtx workspace right below.
++    cublasHandle_t handle;
++    {
++#if !defined(USE_ROCM)
++        c10::cuda::CUDAStreamGuard def_guard(at::cuda::getDefaultCUDAStream());
++#endif
++        handle = at::cuda::getCurrentCUDABlasHandle();
++    }
+ #else
+     cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle(false);
+     // Match the verified 2.12-2.14 CUDA math-mode policy while skipping setup.
+@@ -27,6 +36,6 @@ inline cublasHandle_t exl3_cublas_handle(cudaStream_t stream)
      int device;
      AT_CUDA_CHECK(cudaGetDevice(&device));
      void* workspace = DevCtx::instance().get_ws(device);
@@ -15303,7 +15332,7 @@ index e1d84085..0f6821a3 100644
 +    py::arg("qsa_scores") = c10::nullopt
  );
 diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
-index ca185538..9e02670b 100644
+index ca185538..48043aac 100644
 --- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
 +++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
 @@ -1,4 +1,5 @@
@@ -15312,7 +15341,15 @@ index ca185538..9e02670b 100644
  #include <atomic>
  #include <cstdlib>
  #include <cstring>
-@@ -17,6 +18,7 @@
+@@ -10,6 +11,7 @@
+ #include <torch/extension.h>
+ #include "../util.h"
+ #include "../hgemm.cuh"
++#include "../cublas_handle.cuh"
+ #include "../quant/exl3_gemm.cuh"
+ #include "../quant/hadamard.cuh"
+ #include "../quant/reconstruct.cuh"
+@@ -17,6 +19,7 @@
  #include "../activation.cuh"
  #include "../add.cuh"
  #include "../routing.cuh"
@@ -15320,7 +15357,7 @@ index ca185538..9e02670b 100644
  #if defined(USE_ROCM)
      #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
  #endif
-@@ -88,6 +90,17 @@ static bool moe_shared_stream_enabled()
+@@ -88,6 +91,17 @@ static bool moe_shared_stream_enabled()
      return enabled != 0;
  }
  
@@ -15338,7 +15375,7 @@ index ca185538..9e02670b 100644
  struct MoeSharedStreamCtx
  {
      std::atomic<bool> ready{false};
-@@ -122,35 +135,51 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
+@@ -122,35 +136,51 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
      const at::Tensor& y,
      int num_tokens,
      c10::optional<at::Tensor>& sh_o,
@@ -15405,7 +15442,7 @@ index ca185538..9e02670b 100644
      }
  
      if (run_sh_coop)
-@@ -164,9 +193,14 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
+@@ -164,9 +194,14 @@ cudaEvent_t BC_BlockSparseMLP::launch_shared_expert
      }
      else if (shared_experts)
      {
@@ -15421,7 +15458,7 @@ index ca185538..9e02670b 100644
          sh_o = out_d_sh_n;
      }
  
-@@ -187,14 +221,19 @@ void BC_BlockSparseMLP::run_bszN_impl
+@@ -187,14 +222,19 @@ void BC_BlockSparseMLP::run_bszN_impl
      cudaEvent_t sh_ready_ev
  )
  {
@@ -15443,7 +15480,7 @@ index ca185538..9e02670b 100644
  )
  {
      // Two fused launches per layer cover every (token, expert) slot of the batch (see
-@@ -211,7 +250,7 @@ void BC_BlockSparseMLP::run_bszN
+@@ -211,7 +251,7 @@ void BC_BlockSparseMLP::run_bszN
      // Shared experts run on an aux stream (default, unless EXL3_MOE_SHARED_STREAM=0) so they
      // overlap routed MoE execution before merging the result (through the sigmoid gate if any)
      c10::optional<at::Tensor> sh_o;
@@ -15452,7 +15489,7 @@ index ca185538..9e02670b 100644
  #if defined(USE_ROCM)
      if (rdna_moe && run_bszN_rdna(y, selected_experts, routing_weights, sh_o, sh_ready_ev)) return;
  #endif
-@@ -248,7 +287,8 @@ void BC_BlockSparseMLP::run_bszN_routed
+@@ -248,7 +288,8 @@ void BC_BlockSparseMLP::run_bszN_routed
      const at::Tensor& y,
      at::Tensor scores,
      at::Tensor& selected_experts,
@@ -15462,7 +15499,7 @@ index ca185538..9e02670b 100644
  )
  {
      TORCH_CHECK(has_router, "run_bszN_routed: no router set");
-@@ -261,7 +301,7 @@ void BC_BlockSparseMLP::run_bszN_routed
+@@ -261,7 +302,7 @@ void BC_BlockSparseMLP::run_bszN_routed
          // Fork the shared expert onto the aux stream BEFORE routing so it overlaps both
          // routing and routed MoE execution, joining on main_stream right before merging.
          c10::optional<at::Tensor> sh_o;
@@ -15471,7 +15508,7 @@ index ca185538..9e02670b 100644
          if (router_mode == 1)
          {
              routing_std(y, router_gate, scores, selected_experts, routing_weights, router_per_expert_scale,
-@@ -288,7 +328,7 @@ void BC_BlockSparseMLP::run_bszN_routed
+@@ -288,7 +329,7 @@ void BC_BlockSparseMLP::run_bszN_routed
          routing_ds3_nogroup(y, router_gate, scores, router_bias, selected_experts, routing_weights, router_scale,
                              router_gate_t, router_act, router_gate_i8, router_gate_sb);
      }
@@ -15480,7 +15517,7 @@ index ca185538..9e02670b 100644
  }
  
  #if defined(USE_ROCM)
-@@ -416,7 +456,11 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+@@ -416,7 +457,11 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
      bool _act_relu2,
      bool _sh_coop,
      bool _act_softcap,
@@ -15493,7 +15530,7 @@ index ca185538..9e02670b 100644
  ) :
          yh2                 (std::move(_yh2)),
          yh                  (std::move(_yh)),
-@@ -521,6 +565,70 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+@@ -521,6 +566,70 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
          );
          coop_p.min_expert = min_expert;
          coop_p.max_expert = max_expert;
@@ -15564,7 +15601,7 @@ index ca185538..9e02670b 100644
      }
  
  #if defined(USE_ROCM)
-@@ -642,7 +750,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+@@ -642,7 +751,7 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
  
      TORCH_CHECK(max_expert <= MAX_EXPERTS, "BC_BlockSparseMLP: Too many experts");
  
@@ -15573,7 +15610,7 @@ index ca185538..9e02670b 100644
  }
  
  void BC_BlockSparseMLP::run_single_expert_gr
-@@ -738,10 +846,11 @@ void BC_BlockSparseMLP::run_single_expert
+@@ -738,10 +847,11 @@ void BC_BlockSparseMLP::run_single_expert
      c10::cuda::CUDAGuard device_guard(y.device());
      cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
  
@@ -15587,7 +15624,7 @@ index ca185538..9e02670b 100644
      }
      else
      {
-@@ -834,14 +943,17 @@ void BC_BlockSparseMLP::run_single_expert_dq
+@@ -834,14 +944,17 @@ void BC_BlockSparseMLP::run_single_expert_dq
  
      // INT8 tensor-core / WMMA fast path for mul1 experts: zero extra scratch (reuses yh and
      // dq_temp_up/down), eliminates both output had_r_128 passes and fuses gated act + down had_r_128.
@@ -15608,7 +15645,7 @@ index ca185538..9e02670b 100644
          yh.is_contiguous() && yh.dtype() == at::kHalf &&
          dq_temp_up.is_contiguous() && dq_temp_down.is_contiguous() &&
          interm1.stride(1) == 1 && interm2.stride(1) == 1 && out.stride(1) == 1 &&
-@@ -858,12 +970,12 @@ void BC_BlockSparseMLP::run_single_expert_dq
+@@ -858,12 +971,12 @@ void BC_BlockSparseMLP::run_single_expert_dq
          if (gated)
          {
              had_r_128_quant_int8(y_c, xq, rs, gates[expert_idx]->suh, 1.0f);
@@ -15623,7 +15660,7 @@ index ca185538..9e02670b 100644
          igemm_had_dequant(xq, wq_up, interm2, rs, ups[expert_idx]->svh, ws_u);
  
          // Down input buffer in yh (disjoint from interm1/interm2/interm_a); allocate only if I > ~4*Hi
-@@ -905,7 +1017,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
+@@ -905,7 +1018,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
          }
  
          at::Tensor wq_down = dq_temp_down.view(at::kChar).reshape({-1}).narrow(0, 0, Ho * I).view({Ho, I});
@@ -15632,7 +15669,7 @@ index ca185538..9e02670b 100644
          igemm_had_dequant(xq_d, wq_down, out, rs_d, downs[expert_idx]->svh, ws_d);
          return;
      }
-@@ -918,9 +1030,9 @@ void BC_BlockSparseMLP::run_single_expert_dq
+@@ -918,9 +1031,9 @@ void BC_BlockSparseMLP::run_single_expert_dq
          had_r_128_dual(y, yh1, gates[expert_idx]->suh, c10::nullopt,
                         y, yh2, ups[expert_idx]->suh, c10::nullopt, 1.0);
  
@@ -15644,7 +15681,7 @@ index ca185538..9e02670b 100644
          hgemm_recon(yh2, dq_temp_up, interm2);
  
          had_r_128_dual(interm1, interm1, c10::nullopt, gates[expert_idx]->svh,
-@@ -929,7 +1041,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
+@@ -929,7 +1042,7 @@ void BC_BlockSparseMLP::run_single_expert_dq
      else
      {
          had_r_128(y, yh2, ups[expert_idx]->suh, c10::nullopt, 1.0);
@@ -15653,7 +15690,7 @@ index ca185538..9e02670b 100644
          hgemm_recon(yh2, dq_temp_up, interm2);
          had_r_128(interm2, interm2, c10::nullopt, ups[expert_idx]->svh, 1.0);
      }
-@@ -948,7 +1060,377 @@ void BC_BlockSparseMLP::run_single_expert_dq
+@@ -948,7 +1061,392 @@ void BC_BlockSparseMLP::run_single_expert_dq
          relu2_mul(interm1, interm2, interm_a, act_limit);
  
      had_r_128(interm_a, interm_a, downs[expert_idx]->suh, c10::nullopt, 1.0);
@@ -15951,6 +15988,14 @@ index ca185538..9e02670b 100644
 +            MoeSharedStreamCtx& ctx = moe_shared_stream_ctx(device);
 +            AT_CUDA_CHECK(cudaStreamSynchronize(ctx.raw));
 +        }
++        if (shared_experts && shared_experts->has_fp16())
++        {
++            // Ensure this thread's cuBLAS handle (on default stream) and DevCtx persistent
++            // workspace exist before thread-local stream capture begins.
++            c10::cuda::CUDAStreamGuard def_guard(at::cuda::getDefaultCUDAStream(device));
++            (void) at::cuda::getCurrentCUDABlasHandle();
++            (void) DevCtx::instance().get_ws(device);
++        }
 +
 +        cudaStream_t cap_stream = nullptr;
 +        cudaGraph_t cap_graph = nullptr;
@@ -15965,6 +16010,11 @@ index ca185538..9e02670b 100644
 +                cap_ok = launch_body();
 +            }
 +            cudaError_t end_err = cudaStreamEndCapture(cap_stream, &cap_graph);
++            if (shared_experts && shared_experts->has_fp16())
++            {
++                // Rebind cuBLAS handle off the transient capture stream before destroying it.
++                (void) exl3_cublas_handle(main_stream);
++            }
 +            (void) cudaStreamDestroy(cap_stream);
 +            cap_stream = nullptr;
 +            if (!cap_ok || end_err != cudaSuccess || !cap_graph)
@@ -15990,6 +16040,8 @@ index ca185538..9e02670b 100644
 +                cudaGraph_t abandoned = nullptr;
 +                (void) cudaStreamEndCapture(cap_stream, &abandoned);
 +                if (abandoned) (void) cudaGraphDestroy(abandoned);
++                if (shared_experts && shared_experts->has_fp16())
++                    (void) exl3_cublas_handle(main_stream);
 +                (void) cudaStreamDestroy(cap_stream);
 +            }
 +            if (cap_exec) (void) cudaGraphExecDestroy(cap_exec);
@@ -16033,7 +16085,7 @@ index ca185538..9e02670b 100644
 +#endif
 +}
 diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
-index 2c56bdf2..57abe355 100644
+index 2c56bdf2..7c717c09 100644
 --- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
 +++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.h
 @@ -86,6 +86,37 @@ struct BC_BlockSparseMLP
@@ -16074,7 +16126,7 @@ index 2c56bdf2..57abe355 100644
  
      // Shared expert as its own one-expert fused launch (at its own bit width) instead of the
      // three latency-bound GEMV launches of the BC_GatedMLP graph; the routed launch merges its
-@@ -97,6 +128,17 @@ struct BC_BlockSparseMLP
+@@ -97,6 +128,15 @@ struct BC_BlockSparseMLP
      std::vector<at::Tensor> sh_tables;      // int64 pointer tables (one expert) and scratch, kept alive
      at::Tensor sh_sel, sh_rw;               // (MAX_BSZN, 1): expert 0, weight 1
  
@@ -16084,15 +16136,13 @@ index 2c56bdf2..57abe355 100644
 +    // LoRA there keeps the whole layer off this path (python guard)
 +    bool shared_experts_lora() const
 +    {
-+        auto& se = shared_experts;
-+        return se && ((se->gate && se->gate->has_lora()) || (se->up && se->up->has_lora()) ||
-+                      (se->down && se->down->has_lora()));
++        return shared_experts && shared_experts->any_lora();
 +    }
 +
  #if defined(USE_ROCM)
      // RDNA fused decode (rocm/quant/exl3_gemv_multirow_rdna.cu, exl3_rocm_moe_decode): taken by run_bszN
      // across all activations, gated/non-gated experts, expert biases, and TP/EP expert-range masking
-@@ -178,15 +220,74 @@ struct BC_BlockSparseMLP
+@@ -178,15 +218,74 @@ struct BC_BlockSparseMLP
          bool _act_relu2 = false,
          bool _sh_coop = false,
          bool _act_softcap = false,
@@ -16169,7 +16219,7 @@ index 2c56bdf2..57abe355 100644
      );
  
      void run_bszN_impl
-@@ -202,7 +303,9 @@ struct BC_BlockSparseMLP
+@@ -202,7 +301,9 @@ struct BC_BlockSparseMLP
      (
          const at::Tensor& y,
          at::Tensor& selected_experts,
@@ -16180,7 +16230,7 @@ index 2c56bdf2..57abe355 100644
      );
  
      // Router of the fused decode path (set_router): with it, run_bszN_routed is the whole layer for a
-@@ -237,7 +340,8 @@ struct BC_BlockSparseMLP
+@@ -237,7 +338,8 @@ struct BC_BlockSparseMLP
          const at::Tensor& y,
          at::Tensor scores,
          at::Tensor& selected_experts,
@@ -16190,7 +16240,7 @@ index 2c56bdf2..57abe355 100644
      );
  
      void run_single_expert_gr
-@@ -262,4 +366,12 @@ struct BC_BlockSparseMLP
+@@ -262,4 +364,12 @@ struct BC_BlockSparseMLP
          at::Tensor& interm_a,
          at::Tensor& out
      );
@@ -16942,7 +16992,7 @@ index 5f6ae381..69975153 100644
 +.def_property_readonly("lora_a", [] (const BC_LinearEXL3& l) { return l.lora.a; })
 +.def_property_readonly("lora_b", [] (const BC_LinearEXL3& l) { return l.lora.b; });
 diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.cpp b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
-index 9ec9215a..0f19c997 100644
+index 9ec9215a..11ddd3f7 100644
 --- a/exllamav3/exllamav3_ext/libtorch/mlp.cpp
 +++ b/exllamav3/exllamav3_ext/libtorch/mlp.cpp
 @@ -16,6 +16,7 @@ void BC_GatedMLP::run_bszN_gr
@@ -16953,10 +17003,40 @@ index 9ec9215a..0f19c997 100644
      Graph* graph
  )
  {
-@@ -69,6 +70,16 @@ void BC_GatedMLP::run_bszN_gr
-         if (up->bias) add_gr(u2, up->bias.value(), u2, graph);
-     }
- 
+@@ -61,12 +62,40 @@ void BC_GatedMLP::run_bszN_gr
+         // scratch instead, for every num_tokens including 1
+         at::Tensor g2 = gu_n.select(0, 0);
+         at::Tensor u2 = gu_n.select(0, 1);
+-        at::Tensor gate_xh = guh_n.select(0, 0);
+-        at::Tensor up_xh   = guh_n.select(0, 1);
+-        exl3_gemm_gr(x, gate->trellis, g2, gate->suh, gate_xh, gate->svh, -1, gate->mcg, gate->mul1, 0, graph);
+-        exl3_gemm_gr(x, up->trellis, u2, up->suh, up_xh, up->svh, -1, up->mcg, up->mul1, 0, graph);
+-        if (gate->bias) add_gr(g2, gate->bias.value(), g2, graph);
+-        if (up->bias) add_gr(u2, up->bias.value(), u2, graph);
++        if (gate_fp16)
++        {
++            hgemm_gr(x, gate_fp16->weight, g2, graph);
++            if (gate_fp16->bias) add_gr(g2, gate_fp16->bias.value(), g2, graph);
++        }
++        else
++        {
++            at::Tensor gate_xh = guh_n.select(0, 0);
++            exl3_gemm_gr(x, gate->trellis, g2, gate->suh, gate_xh, gate->svh, -1, gate->mcg, gate->mul1, 0, graph);
++            if (gate->bias) add_gr(g2, gate->bias.value(), g2, graph);
++        }
++        if (up_fp16)
++        {
++            hgemm_gr(x, up_fp16->weight, u2, graph);
++            if (up_fp16->bias) add_gr(u2, up_fp16->bias.value(), u2, graph);
++        }
++        else
++        {
++            at::Tensor up_xh = guh_n.select(0, 1);
++            exl3_gemm_gr(x, up->trellis, u2, up->suh, up_xh, up->svh, -1, up->mcg, up->mul1, 0, graph);
++            if (up->bias) add_gr(u2, up->bias.value(), u2, graph);
++        }
++    }
++
 +    // Runtime LoRA deltas on the gate/up outputs, before the activation (the handles are bound
 +    // in both configurations; without an active adapter these are no-ops)
 +    if (active_lora)
@@ -16964,17 +17044,32 @@ index 9ec9215a..0f19c997 100644
 +        at::Tensor g2 = gu_n.select(0, 0);
 +        at::Tensor u2 = gu_n.select(0, 1);
 +        if (gate) gate->lora_gr(x, g2, graph);
++        else if (gate_fp16) gate_fp16->lora_gr(x, g2, graph);
 +        if (up) up->lora_gr(x, u2, graph);
-+    }
-+
-     at::Tensor g = gu_n.select(0, 0).unsqueeze(0);
-     at::Tensor u = gu_n.select(0, 1).unsqueeze(0);
++        else if (up_fp16) up_fp16->lora_gr(x, u2, graph);
+     }
  
-@@ -82,12 +93,14 @@ void BC_GatedMLP::run_bszN_gr
-     exl3_gemm_gr(a_n, down->trellis, d, down->suh, down_xh_n, down->svh, -1, down->mcg, down->mul1, 0, graph);
-     if (down->bias)
-         add_gr(d, down->bias.value(), d, graph);
-+    if (active_lora) down->lora_gr(a_n, d, graph);
+     at::Tensor g = gu_n.select(0, 0).unsqueeze(0);
+@@ -79,15 +108,26 @@ void BC_GatedMLP::run_bszN_gr
+     else if (act_relu2)
+         relu2_mul_gr(g, u, a_n, act_limit, graph);
+ 
+-    exl3_gemm_gr(a_n, down->trellis, d, down->suh, down_xh_n, down->svh, -1, down->mcg, down->mul1, 0, graph);
+-    if (down->bias)
+-        add_gr(d, down->bias.value(), d, graph);
++    if (down_fp16)
++    {
++        hgemm_gr(a_n, down_fp16->weight, d, graph);
++        if (down_fp16->bias) add_gr(d, down_fp16->bias.value(), d, graph);
++        if (active_lora) down_fp16->lora_gr(a_n, d, graph);
++    }
++    else
++    {
++        exl3_gemm_gr(a_n, down->trellis, d, down->suh, down_xh_n, down->svh, -1, down->mcg, down->mul1, 0, graph);
++        if (down->bias)
++            add_gr(d, down->bias.value(), d, graph);
++        if (active_lora) down->lora_gr(a_n, d, graph);
++    }
  }
  
  void BC_GatedMLP::run_bszN
@@ -16986,12 +17081,20 @@ index 9ec9215a..0f19c997 100644
  )
  {
      int num_tokens = (int) x.numel() / (int) x.size(-1);
-@@ -97,11 +110,16 @@ void BC_GatedMLP::run_bszN
+@@ -97,11 +137,24 @@ void BC_GatedMLP::run_bszN
      c10::cuda::CUDAGuard device_guard(x.device());
      cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
  
 -    Graph& g = graph_bszN[graphidx];
 +    const bool active_lora = use_lora && any_lora();
++    if (has_fp16())
++    {
++        // cuBLAS nodes from hgemm_gr cannot be pointer-patched by Graph::launch across varying
++        // x/d addresses; run eagerly here. Outer static-buffer captures (e.g. split-MoE decode
++        // CUDA Graphs) call run_bszN_gr directly and capture the cuBLAS nodes into the graph.
++        run_bszN_gr(x, d, num_tokens, active_lora, nullptr);
++        return;
++    }
 +    if (active_lora && !graph_bszN_lora[graphidx])
 +        graph_bszN_lora[graphidx] = std::make_unique<Graph>();
 +    Graph& g = active_lora ? *graph_bszN_lora[graphidx] : graph_bszN[graphidx];
@@ -17005,7 +17108,7 @@ index 9ec9215a..0f19c997 100644
          g.ready_to_record = true;
      }
      else
-@@ -109,10 +127,12 @@ void BC_GatedMLP::run_bszN
+@@ -109,10 +162,12 @@ void BC_GatedMLP::run_bszN
          if (!g.ready)
          {
              GraphCapture capture(g);
@@ -17019,7 +17122,7 @@ index 9ec9215a..0f19c997 100644
          std::vector<PPTR> args;
          if (gu_ptrs_trellis)
          {
-@@ -120,14 +140,27 @@ void BC_GatedMLP::run_bszN
+@@ -120,14 +175,27 @@ void BC_GatedMLP::run_bszN
          }
          else
          {
@@ -17050,7 +17153,7 @@ index 9ec9215a..0f19c997 100644
          }
          args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
          if (down->bias)
-@@ -135,6 +168,8 @@ void BC_GatedMLP::run_bszN
+@@ -135,6 +203,8 @@ void BC_GatedMLP::run_bszN
              args.emplace_back(GP_add_x, (void*) d.data_ptr());
              args.emplace_back(GP_add_z, (void*) d.data_ptr());
          }
@@ -17059,7 +17162,7 @@ index 9ec9215a..0f19c997 100644
  
          g.launch(args, stream);
      }
-@@ -144,6 +179,7 @@ void BC_MLP::run_bsz1_gr
+@@ -144,6 +214,7 @@ void BC_MLP::run_bsz1_gr
  (
      const at::Tensor& x,
      at::Tensor& d,
@@ -17067,7 +17170,7 @@ index 9ec9215a..0f19c997 100644
      Graph* graph
  )
  {
-@@ -158,6 +194,7 @@ void BC_MLP::run_bsz1_gr
+@@ -158,6 +229,7 @@ void BC_MLP::run_bsz1_gr
      }
  
      up->run_gr(x_in, u, graph);
@@ -17075,7 +17178,7 @@ index 9ec9215a..0f19c997 100644
  
      if (act_silu)
          silu_mul_gr(u, ones, u, act_limit, graph);
-@@ -171,50 +208,65 @@ void BC_MLP::run_bsz1_gr
+@@ -171,50 +243,65 @@ void BC_MLP::run_bsz1_gr
      {
          at::Tensor yp3 = yp.value().view({1, 1, -1});
          down->run_gr(u, yp3, graph);
@@ -17152,7 +17255,7 @@ index 9ec9215a..0f19c997 100644
              args.emplace_back(GP_copy2d_src, (void*) yp.value().data_ptr());
              args.emplace_back(GP_copy2d_dst, (void*) d.data_ptr());
          }
-@@ -226,8 +278,9 @@ void BC_MLP::run_bsz1
+@@ -226,8 +313,9 @@ void BC_MLP::run_bsz1
                  args.emplace_back(GP_add_x, (void*) d.data_ptr());
                  args.emplace_back(GP_add_z, (void*) d.data_ptr());
              }
@@ -17165,7 +17268,7 @@ index 9ec9215a..0f19c997 100644
  }
 \ No newline at end of file
 diff --git a/exllamav3/exllamav3_ext/libtorch/mlp.h b/exllamav3/exllamav3_ext/libtorch/mlp.h
-index 8cb75492..ebc7189f 100644
+index 8cb75492..0f676ec3 100644
 --- a/exllamav3/exllamav3_ext/libtorch/mlp.h
 +++ b/exllamav3/exllamav3_ext/libtorch/mlp.h
 @@ -1,6 +1,7 @@
@@ -17176,9 +17279,13 @@ index 8cb75492..ebc7189f 100644
  #include <vector>
  #include <pybind11/pybind11.h>
  namespace py = pybind11;
-@@ -39,9 +40,15 @@ struct BC_GatedMLP
+@@ -38,10 +39,26 @@ struct BC_GatedMLP
+     std::shared_ptr<BC_LinearEXL3> up;
      std::shared_ptr<BC_LinearEXL3> down;
      float act_limit;
++    std::shared_ptr<BC_LinearFP16> gate_fp16;
++    std::shared_ptr<BC_LinearFP16> up_fp16;
++    std::shared_ptr<BC_LinearFP16> down_fp16;
  
 -    // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (num_tokens==1 behaves exactly as
 -    // the original dedicated bsz-1 path)
@@ -17189,12 +17296,48 @@ index 8cb75492..ebc7189f 100644
 +
 +    bool any_lora() const
 +    {
-+        return (gate && gate->has_lora()) || (up && up->has_lora()) || (down && down->has_lora());
++        return (gate && gate->has_lora()) || (up && up->has_lora()) || (down && down->has_lora()) ||
++               (gate_fp16 && gate_fp16->has_lora()) || (up_fp16 && up_fp16->has_lora()) ||
++               (down_fp16 && down_fp16->has_lora());
++    }
++
++    bool has_fp16() const
++    {
++        return gate_fp16 || up_fp16 || down_fp16;
 +    }
  
      // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
      // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
-@@ -104,13 +111,15 @@ struct BC_GatedMLP
+@@ -74,7 +91,10 @@ struct BC_GatedMLP
+         std::shared_ptr<BC_LinearEXL3> _gate,
+         std::shared_ptr<BC_LinearEXL3> _up,
+         std::shared_ptr<BC_LinearEXL3> _down,
+-        float _act_limit
++        float _act_limit,
++        std::shared_ptr<BC_LinearFP16> _gate_fp16 = nullptr,
++        std::shared_ptr<BC_LinearFP16> _up_fp16 = nullptr,
++        std::shared_ptr<BC_LinearFP16> _down_fp16 = nullptr
+     ) :
+         guh                 (std::move(_guh)),
+         gu                  (std::move(_gu)),
+@@ -92,9 +112,14 @@ struct BC_GatedMLP
+         gate                (_gate),
+         up                  (_up),
+         down                (_down),
+-        act_limit           (_act_limit)
++        act_limit           (_act_limit),
++        gate_fp16           (_gate_fp16),
++        up_fp16             (_up_fp16),
++        down_fp16           (_down_fp16)
+     {
+-        TORCH_CHECK(gu_ptrs_trellis.has_value() || (gate && up), "BC_GatedMLP: need fused mgemm tensors or gate/up handles");
++        TORCH_CHECK(gu_ptrs_trellis.has_value() || ((gate || gate_fp16) && (up || up_fp16)),
++                    "BC_GatedMLP: need fused mgemm tensors or gate/up handles");
++        TORCH_CHECK(down || down_fp16, "BC_GatedMLP: need down handle");
+         TORCH_CHECK(guh.is_contiguous() && gu.is_contiguous() && guh.size(1) == MAX_BSZN && gu.size(1) == MAX_BSZN,
+                     "BC_GatedMLP: guh/gu must be contiguous (2, MAX_BSZN, width) statics");
+     }
+@@ -104,13 +129,15 @@ struct BC_GatedMLP
          const at::Tensor& x,
          at::Tensor& d,
          int num_tokens,
@@ -17211,7 +17354,7 @@ index 8cb75492..ebc7189f 100644
      );
  };
  
-@@ -135,6 +144,12 @@ struct BC_MLP
+@@ -135,6 +162,12 @@ struct BC_MLP
      int out_size;                   // exact width of d
  
      Graph graph_bsz1;
@@ -17224,7 +17367,7 @@ index 8cb75492..ebc7189f 100644
  
      BC_MLP
      (
-@@ -169,12 +184,14 @@ struct BC_MLP
+@@ -169,12 +202,14 @@ struct BC_MLP
      (
          const at::Tensor& x,
          at::Tensor& d,
@@ -17242,12 +17385,30 @@ index 8cb75492..ebc7189f 100644
  };
 \ No newline at end of file
 diff --git a/exllamav3/exllamav3_ext/libtorch/mlp_bc.h b/exllamav3/exllamav3_ext/libtorch/mlp_bc.h
-index 8e9f1cdd..e7aeff39 100644
+index 8e9f1cdd..b9aa4554 100644
 --- a/exllamav3/exllamav3_ext/libtorch/mlp_bc.h
 +++ b/exllamav3/exllamav3_ext/libtorch/mlp_bc.h
-@@ -37,7 +37,8 @@ py::class_<BC_GatedMLP, std::shared_ptr<BC_GatedMLP>>(m, "BC_GatedMLP").def
+@@ -17,7 +17,10 @@ py::class_<BC_GatedMLP, std::shared_ptr<BC_GatedMLP>>(m, "BC_GatedMLP").def
+         std::shared_ptr<BC_LinearEXL3>,
+         std::shared_ptr<BC_LinearEXL3>,
+         std::shared_ptr<BC_LinearEXL3>,
+-        float
++        float,
++        std::shared_ptr<BC_LinearFP16>,
++        std::shared_ptr<BC_LinearFP16>,
++        std::shared_ptr<BC_LinearFP16>
+     >(),
+     py::arg("guh"),
+     py::arg("gu"),
+@@ -35,9 +38,13 @@ py::class_<BC_GatedMLP, std::shared_ptr<BC_GatedMLP>>(m, "BC_GatedMLP").def
+     py::arg("gate"),
+     py::arg("up"),
      py::arg("down"),
-     py::arg("act_limit")
+-    py::arg("act_limit")
++    py::arg("act_limit"),
++    py::arg("gate_fp16") = nullptr,
++    py::arg("up_fp16") = nullptr,
++    py::arg("down_fp16") = nullptr
  )
 -.def("run_bszN", &BC_GatedMLP::run_bszN);
 +.def("run_bszN", &BC_GatedMLP::run_bszN,
@@ -17255,7 +17416,7 @@ index 8e9f1cdd..e7aeff39 100644
  
  py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
  (
-@@ -68,4 +69,5 @@ py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
+@@ -68,4 +75,5 @@ py::class_<BC_MLP, std::shared_ptr<BC_MLP>>(m, "BC_MLP").def
      py::arg("hidden_size"),
      py::arg("out_size")
  )
@@ -45582,18 +45743,34 @@ index 7f33fa51..75da4a52 100644
              final_hidden_states = final_hidden_states.to(out_dtype)
          return final_hidden_states
 diff --git a/exllamav3/modules/block_sparse_mlp_cpu.py b/exllamav3/modules/block_sparse_mlp_cpu.py
-index 120582ee..a1ca7119 100644
+index 120582ee..2b780c75 100644
 --- a/exllamav3/modules/block_sparse_mlp_cpu.py
 +++ b/exllamav3/modules/block_sparse_mlp_cpu.py
-@@ -2,6 +2,7 @@ from __future__ import annotations
+@@ -2,16 +2,21 @@ from __future__ import annotations
  import os
  import torch
  from ..ext import exllamav3_ext as ext
 +from ..util.tensor import buffered_interleaved_arange
++
++def _env_flag(name: str, default: str = "") -> bool:
++    return os.environ.get(name, default).strip().lower() not in ("", "0", "false", "off")
++
  
  # Kernel-fused issue/collect for decode-size split jobs (EXL3_MOE_SPLIT_FUSED=0 restores the
  # cudaMemcpyAsync path for A/B testing)
-@@ -58,13 +59,21 @@ def _expert_stats_path(config, num_experts):
+-_split_fused = os.environ.get("EXL3_MOE_SPLIT_FUSED", "1") != "0"
++_split_fused = _env_flag("EXL3_MOE_SPLIT_FUSED", "1")
+ 
+ # EXL3_SPLIT_PROF=1: CUDA-event brackets around the fused issue enqueue and the collect
+ # wait+readback, reported as stream-time percentiles every ~2048 brackets. The collect
+ # bracket is the true exposed stall: it runs after the GPU's own expert work, so any time
+ # there is worker lateness the GPU could not hide.
+-_split_prof = bool(os.environ.get("EXL3_SPLIT_PROF"))
++_split_prof = _env_flag("EXL3_SPLIT_PROF")
+ _sprof = {"issue": [], "wait": []}
+ 
+ def _sprof_wrap(kind, layer, fn):
+@@ -58,13 +63,21 @@ def _expert_stats_path(config, num_experts):
      default identity placement costs anyway)"""
      import hashlib
      key = hashlib.sha1(f"{os.path.abspath(config.directory)}|{num_experts}".encode()).hexdigest()[:16]
@@ -45616,7 +45793,7 @@ index 120582ee..a1ca7119 100644
  def _expert_stats_load(config, num_experts):
      import json
      try:
-@@ -82,8 +91,11 @@ def save_expert_stats(infer_params):
+@@ -82,8 +95,11 @@ def save_expert_stats(infer_params):
      sample keeps the file's previous entries (it must not overwrite a settled profile); the
      counts themselves are decayed, so the threshold is in decode steps, not hits"""
      import json, tempfile
@@ -45629,7 +45806,7 @@ index 120582ee..a1ca7119 100644
          return
      config = reg[0].config
      # The profiles are per expert count, which a draft component sharing the config needn't share
-@@ -91,7 +103,9 @@ def save_expert_stats(infer_params):
+@@ -91,7 +107,9 @@ def save_expert_stats(infer_params):
      for m in reg:
          if m._split_hist is None or getattr(m, "tid2eid_key", None):
              continue
@@ -45640,7 +45817,7 @@ index 120582ee..a1ca7119 100644
          if sum(hist) <= 0.0:
              continue
          E = m.num_experts
-@@ -100,9 +114,20 @@ def save_expert_stats(infer_params):
+@@ -100,9 +118,20 @@ def save_expert_stats(infer_params):
          for r, c in enumerate(hist):
              counts[perm[r]] = c
          by_count.setdefault(E, {})[m.key] = counts
@@ -45662,7 +45839,12 @@ index 120582ee..a1ca7119 100644
          path = _expert_stats_path(config, E)
          try:
              os.makedirs(os.path.dirname(path), exist_ok = True)
-@@ -141,18 +166,188 @@ def run_pending_swap_sweeps(infer_params):
+@@ -137,22 +166,192 @@ def run_pending_swap_sweeps(infer_params):
+     # the ring is drained and the worker idle by construction.
+     for d in sorted({m.device.index for m in reg if m.device is not None}):
+         torch.cuda.synchronize(d)
+-    if os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"):
++    if _env_flag("EXL3_MOE_CPU_SWAP_VERIFY"):
          for h in {m.cpu_host for m in reg}:
              assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
                  "swap sweep: job ring not drained after all-device sync"
@@ -45674,6 +45856,7 @@ index 120582ee..a1ca7119 100644
 -        n = m._split_sweep_layer(budget)
 -        budget -= n
 -        total += n
+-    if total and os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
 +    # The budget bounds the time a sweep takes (two checkpoint reads per swap). It goes to the swaps that
 +    # move the most hits off the CPU, whatever layer they are in. Skip layers currently lending GPU slots.
 +    budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MAX", 128))
@@ -45685,7 +45868,7 @@ index 120582ee..a1ca7119 100644
 +    for _, i, r_cold, r_hot in swaps[:budget]:
 +        chosen.setdefault(i, []).append((r_cold, r_hot))
 +    total = sum(m._split_sweep_layer(chosen.get(i, [])) for i, m in enumerate(active))
-     if total and os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
++    if total and _env_flag("EXL3_MOE_CPU_SWAP_DEBUG"):
          print(f" -- expert swap sweep: {total} swaps", flush = True)
  
  
@@ -45851,7 +46034,7 @@ index 120582ee..a1ca7119 100644
 +            _sync_and_land()
 +            completed += len(promo_phase2)
 +
-+    if completed and os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
++    if completed and _env_flag("EXL3_MOE_CPU_SWAP_DEBUG"):
 +        print(f" -- idle promote rebalance: {completed} hot experts promoted (more={has_more})", flush = True)
 +    return completed, has_more
 +
@@ -45859,7 +46042,7 @@ index 120582ee..a1ca7119 100644
  def register_split_module(infer_params, module):
      """Add a split module to the config's dynamic-placement registry. Its first entry drives the per-step hooks
      (_split_swap_tick), so a draft component sharing the config (an MTP head: loads first, drafts N times) goes last"""
-@@ -189,6 +384,18 @@ _WDDM = os.name == "nt" or os.path.exists("/dev/dxg")
+@@ -189,6 +388,18 @@ _WDDM = os.name == "nt" or os.path.exists("/dev/dxg")
  _PROMOTE_BUDGET = max(0, int(os.environ.get("EXL3_MOE_CPU_PROMOTE_BUDGET", 3 if _WDDM else 6)))
  _PROMOTE_RATIO = 1.5        # a miss is promoted when its decayed count is this many times the victim's
  _PROMOTE_DECAY = 0.98       # per-step decay of the hit counts
@@ -45878,7 +46061,7 @@ index 120582ee..a1ca7119 100644
  
  
  class _PromoteState:
-@@ -218,6 +425,19 @@ class _PromoteState:
+@@ -218,6 +429,19 @@ class _PromoteState:
          self.snap_np = self.snap.numpy()
          self.prev = np.zeros((n, e), dtype = np.float32)
          self.busy = np.zeros((n, e), dtype = bool)
@@ -45898,7 +46081,7 @@ index 120582ee..a1ca7119 100644
          self.devices = sorted({torch.device(m.device).index or 0 for m in self.modules})
          self.snap_ev = {}
          self.stats = dict(routed = 0, missed = 0, steps = 0, ms = 0.0)
-@@ -242,6 +462,144 @@ class _PromoteState:
+@@ -242,6 +466,144 @@ class _PromoteState:
          self.land_np = self.land.numpy()
          self.land_ev = []
          self.decide_rows = None           # rows of the pass awaiting its decide (see promote_tick)
@@ -46043,7 +46226,7 @@ index 120582ee..a1ca7119 100644
  
  
  def promote_tick(ip):
-@@ -255,6 +613,42 @@ def promote_tick(ip):
+@@ -255,6 +617,42 @@ def promote_tick(ip):
      _split_promote_decide(ps, rows)
  
  
@@ -46086,19 +46269,11 @@ index 120582ee..a1ca7119 100644
  def _split_promote_land(ip, modules):
      """(1) of the promote-on-miss step for every split module (called from the first module's submit, before any
      layer's selection translate of the pass). Transfers that landed take effect in the map, on the compute stream
-@@ -265,52 +659,138 @@ def _split_promote_land(ip, modules):
+@@ -265,53 +663,139 @@ def _split_promote_land(ip, modules):
      ps = getattr(ip, "moe_cpu_promote_state", None)
      if ps is None or ps.head is not modules[0]:
          ps = ip.moe_cpu_promote_state = _PromoteState(modules)
-+    elif ps.staged_ops:
-+        # Fresh ops (staged_age == 0) from the round that just finished stay queued so L0..L34
-+        # stagger 1 DMA per layer inside CPU-MoE wait gaps; flush only if leftover from an earlier pass.
-+        if ps.staged_age > 0:
-+            promote_drain_staged(ip, 0)
-+            ps.staged_age = 0
-+        else:
-+            ps.staged_age = 1
-     verify = os.environ.get("EXL3_MOE_CPU_PROMOTE_VERIFY")
+-    verify = os.environ.get("EXL3_MOE_CPU_PROMOTE_VERIFY")
 -    n = 0
 -    uploads = {}                          # device -> [(module, first pair, end pair)], contiguous per device
 -    for i, m in enumerate(ps.modules):
@@ -46108,6 +46283,15 @@ index 120582ee..a1ca7119 100644
 -        for t in m._split_pending:
 -            if not t["ev"].query():
 -                keep.append(t)
++    elif ps.staged_ops:
++        # Fresh ops (staged_age == 0) from the round that just finished stay queued so L0..L34
++        # stagger 1 DMA per layer inside CPU-MoE wait gaps; flush only if leftover from an earlier pass.
++        if ps.staged_age > 0:
++            promote_drain_staged(ip, 0)
++            ps.staged_age = 0
++        else:
++            ps.staged_age = 1
++    verify = _env_flag("EXL3_MOE_CPU_PROMOTE_VERIFY")
 +    fast_land = _promo_fast_ctrl_enabled()
 +    if fast_land:
 +        by_dev = None
@@ -46151,6 +46335,7 @@ index 120582ee..a1ca7119 100644
 -            ev = torch.cuda.Event()
 -            ev.record(torch.cuda.current_stream(dev))
 -            ps.land_ev.append(ev)
+-    if os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
 +            keep = None
 +            mptr = ps.mod_map_ptrs[i]
 +            d_idx = ps.mod_dev_idxs[i]
@@ -46266,10 +46451,11 @@ index 120582ee..a1ca7119 100644
 +                ev = torch.cuda.Event()
 +                ev.record(torch.cuda.current_stream(dev))
 +                ps.land_ev.append(ev)
-     if os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"):
++    if _env_flag("EXL3_MOE_CPU_SWAP_DEBUG"):
          ps.stats["ms"] += time.perf_counter() - t0
      return ps
-@@ -325,26 +805,185 @@ def _split_promote_decide(ps, rows):
+ 
+@@ -325,26 +809,185 @@ def _split_promote_decide(ps, rows):
      slot's last reader was a previous pass). (4) The worker slots promotions freed take the least-used unrouted
      residents, copied out on the promotion stream; the map flips once the copy has landed (_split_promote_land).
      Every transfer leaves the expert live where it was until its copy is complete, so a route always finds valid
@@ -46279,7 +46465,8 @@ index 120582ee..a1ca7119 100644
 +        return
      import time
      t0 = time.perf_counter()
-     debug = os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG")
+-    debug = os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG")
++    debug = _env_flag("EXL3_MOE_CPU_SWAP_DEBUG")
 +    def _demote_need(m):
 +        if getattr(m, "_lent_active", False):
 +            return 0
@@ -46459,7 +46646,7 @@ index 120582ee..a1ca7119 100644
          import numpy as np
          resident = ps.mp < ps.first
          quiet = resident & ~routed & ~ps.busy                 # demotion candidates
-@@ -354,34 +993,41 @@ def _split_promote_decide(ps, rows):
+@@ -354,34 +997,41 @@ def _split_promote_decide(ps, rows):
          if debug:
              ps.stats["routed"] += int(routed.sum())
              ps.stats["missed"] += int((routed & ~resident).sum())
@@ -46513,7 +46700,7 @@ index 120582ee..a1ca7119 100644
              if not k:
                  continue
              cand = np.where(quiet[i], ps.prev[i], inf[i])
-@@ -389,18 +1035,29 @@ def _split_promote_decide(ps, rows):
+@@ -389,18 +1039,29 @@ def _split_promote_decide(ps, rows):
              host, first = m.cpu_host, m.cpu_split_first
              dev = torch.device(m.device)
              for r in rs.tolist():
@@ -46548,7 +46735,7 @@ index 120582ee..a1ca7119 100644
      if debug:
          st = ps.stats
          st["steps"] += 1
-@@ -439,6 +1096,23 @@ def _split_promote_verify(m, t):
+@@ -439,6 +1100,23 @@ def _split_promote_verify(m, t):
                  fresh = stc.get_tensor(key + "." + tname, live.device, float2half = tname != "trellis")
                  assert torch.equal(fresh, live), f"promote verify failed: {key}.{tname}"
          return
@@ -46572,7 +46759,7 @@ index 120582ee..a1ca7119 100644
      spec = host.specs[m.cpu_layer_idx]
      layout, _ = host._stream_layout(spec)
      eb = spec["expert_bytes"]
-@@ -497,6 +1171,196 @@ _EXCLUSIVE = "moe_cpu_split and moe_cpu_offload are mutually exclusive within a
+@@ -497,6 +1175,196 @@ _EXCLUSIVE = "moe_cpu_split and moe_cpu_offload are mutually exclusive within a
  _CPU_GATED_ACTS = ("silu", "gelu", "swiglu_oai", "swiglu_softcap")
  
  
@@ -46769,7 +46956,7 @@ index 120582ee..a1ca7119 100644
  class BlockSparseMLP_CPU:
  
      def _cpu_incompatible(self, split: bool) -> str | None:
-@@ -525,10 +1389,75 @@ class BlockSparseMLP_CPU:
+@@ -525,10 +1393,75 @@ class BlockSparseMLP_CPU:
          self._split_spares = 0
          self._split_pending = None
          self._split_submit_rows = 0
@@ -46845,7 +47032,7 @@ index 120582ee..a1ca7119 100644
      def cpu_maybe_offload_load(self, device, **kwargs) -> bool:
          """Whole-layer offload claim: when the budget allows and the layer is eligible,
          register the routed experts with the CPU worker instead of loading them; the caller
-@@ -610,26 +1539,144 @@ class BlockSparseMLP_CPU:
+@@ -610,26 +1543,144 @@ class BlockSparseMLP_CPU:
          if self.cpu_split_first is not None and getattr(self, "_split_dynamic", False):
              dev = torch.device(self.device)
              first, spares = self.cpu_split_first, self._split_spares
@@ -46994,7 +47181,7 @@ index 120582ee..a1ca7119 100644
              host = getattr(self, "cpu_host", None)
              if host is not None:
                  # The generator waits on the compute stream only: a pass's transfers can still be running
-@@ -650,6 +1697,7 @@ class BlockSparseMLP_CPU:
+@@ -650,6 +1701,7 @@ class BlockSparseMLP_CPU:
                      reg.remove(self)
                  self._split_map = None
                  self._split_hist = None
@@ -47002,7 +47189,7 @@ index 120582ee..a1ca7119 100644
                  self._split_pending = None
                  self.config.infer_params.moe_cpu_promote_state = None
          if self.cpu_offload:
-@@ -676,10 +1724,12 @@ class BlockSparseMLP_CPU:
+@@ -676,10 +1728,12 @@ class BlockSparseMLP_CPU:
          if self._split_map is not None:
              self._split_submit_rows = bsz
              self._split_swap_tick()
@@ -47019,7 +47206,7 @@ index 120582ee..a1ca7119 100644
          if bsz < self.cpu_host.stream_min_rows:
              # Fused fast path: one kernel does the map translate + staging writes straight
              # into the pinned slot, skipping the whole activation payload (and, downstream,
-@@ -698,16 +1748,22 @@ class BlockSparseMLP_CPU:
+@@ -698,16 +1752,22 @@ class BlockSparseMLP_CPU:
              sel_cpu = self._split_translate(selected_experts)
              return None, self.cpu_host.submit_issue(
                  self.cpu_layer_idx, y, sel_cpu, routing_weights)
@@ -47047,7 +47234,7 @@ index 120582ee..a1ca7119 100644
                  all_flat = selected_experts.reshape(-1)
                  all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
                  all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
-@@ -718,15 +1774,24 @@ class BlockSparseMLP_CPU:
+@@ -718,15 +1778,24 @@ class BlockSparseMLP_CPU:
                  cpu_neg = all_h[0] + sum(gpu_list)
                  self._split_prefill_gpu_counts = gpu_list + [gpu_sent]
                  pre_cpu_counts = (cpu_neg, cpu_list)
@@ -47075,7 +47262,7 @@ index 120582ee..a1ca7119 100644
          in-place physical-slot translate -- the bsz-1 routing statics are read by captured
          graphs at baked addresses -- and the worker-side selection with -1 sentinels for
          GPU-resident picks); the static split is a tail offset."""
-@@ -744,7 +1809,8 @@ class BlockSparseMLP_CPU:
+@@ -744,7 +1813,8 @@ class BlockSparseMLP_CPU:
              buf = torch.empty(n, dtype = torch.long, device = selected_experts.device)
          sel_cpu = buf.view(selected_experts.shape)
          ext.moe_split_map(
@@ -47085,7 +47272,7 @@ index 120582ee..a1ca7119 100644
              buf, self.cpu_split_first)
          return sel_cpu
  
-@@ -771,6 +1837,19 @@ class BlockSparseMLP_CPU:
+@@ -771,6 +1841,19 @@ class BlockSparseMLP_CPU:
          final_hidden_states, cpu_pending = self.cpu_offload_issue(shape, y, selected_experts, routing_weights, params)
          return self.cpu_split_combine(final_hidden_states, None, cpu_pending, shape)
  
@@ -47105,7 +47292,7 @@ index 120582ee..a1ca7119 100644
      def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None):
          """Fold the CPU tail partial into the routed sum (stream-ordered: the collect
          enqueues a flag wait ahead of the readback, so the add consumes the worker's output
-@@ -822,19 +1901,42 @@ class BlockSparseMLP_CPU:
+@@ -822,19 +1905,42 @@ class BlockSparseMLP_CPU:
          cpu = torch.device("cpu")
          experts = self.gates + self.ups + self.downs
  
@@ -47156,7 +47343,7 @@ index 120582ee..a1ca7119 100644
          def bias_keys(ls):
              has = [(l.key + ".bias") in stc.tensor_file_map for l in ls]
              if any(has) and not all(has):
-@@ -884,13 +1986,13 @@ class BlockSparseMLP_CPU:
+@@ -884,13 +1990,13 @@ class BlockSparseMLP_CPU:
          host = MoeCpuHost.for_config(self.config)
          self.cpu_host = host
          self.cpu_component = comp
@@ -47176,7 +47363,7 @@ index 120582ee..a1ca7119 100644
  
          # Small per-expert tensors resident on the GPU for the streamed-prefill dequant path
          # (lists, not stacks: the fetches may be deferred and fill in place)
-@@ -921,9 +2023,11 @@ class BlockSparseMLP_CPU:
+@@ -921,9 +2027,11 @@ class BlockSparseMLP_CPU:
              aux = aux,
              interm_fp32 = self.interm_dtype == torch.float,
              act_limit2 = float(self.act_limit2 or 0.0),
@@ -47189,7 +47376,7 @@ index 120582ee..a1ca7119 100644
          return True
  
  
-@@ -941,20 +2045,43 @@ class BlockSparseMLP_CPU:
+@@ -941,20 +2049,43 @@ class BlockSparseMLP_CPU:
          cpu = torch.device("cpu")
          first = self.num_experts - split_k
  
@@ -47242,7 +47429,7 @@ index 120582ee..a1ca7119 100644
              if any(has) and not all(has):
                  print(f" !! {self.key}: mixed expert biases, CPU split skipped")
                  return None
-@@ -963,6 +2090,13 @@ class BlockSparseMLP_CPU:
+@@ -963,6 +2094,13 @@ class BlockSparseMLP_CPU:
          if any(c is None for c in checks):
              return False
  
@@ -47256,7 +47443,7 @@ index 120582ee..a1ca7119 100644
          # Optional frequency-guided placement (EXL3_MOE_CPU_SPLIT_STATS = json of per-layer
          # selection counts, e.g. from a probe run): permute the expert order hot-to-cold so
          # the offloaded tail holds the least-selected experts. The router weight rows (and
-@@ -971,68 +2105,201 @@ class BlockSparseMLP_CPU:
+@@ -971,68 +2109,201 @@ class BlockSparseMLP_CPU:
          # space. Measured on lfm2.5: the coldest 12/32 experts draw ~8% of selections vs
          # 37.5% uniform, cutting the CPU share per layer ~4.5x
          self._split_perm = None
@@ -47500,7 +47687,7 @@ index 120582ee..a1ca7119 100644
  
          def fetch_aux(ls, suffix, optional = False):
              out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,
-@@ -1049,6 +2316,10 @@ class BlockSparseMLP_CPU:
+@@ -1049,6 +2320,10 @@ class BlockSparseMLP_CPU:
              aux["svh_g"] = fetch_aux(self.gates, ".svh")
              aux["bias_g"] = fetch_aux(self.gates, ".bias", True)
  
@@ -47511,7 +47698,7 @@ index 120582ee..a1ca7119 100644
          self.cpu_layer_idx = host.register_layer(
              self.key,
              [l.key for l in self.gates[wfirst:]] if self.gated else [],
-@@ -1061,30 +2332,681 @@ class BlockSparseMLP_CPU:
+@@ -1061,30 +2336,681 @@ class BlockSparseMLP_CPU:
              aux = aux,
              interm_fp32 = self.interm_dtype == torch.float,
              act_limit2 = float(self.act_limit2 or 0.0),
@@ -48204,7 +48391,7 @@ index 120582ee..a1ca7119 100644
  
      def _split_swap_tick(self):
          """Dynamic placement sweep trigger: the first registered module counts decode
-@@ -1096,10 +3018,14 @@ class BlockSparseMLP_CPU:
+@@ -1096,10 +3022,14 @@ class BlockSparseMLP_CPU:
          reg = ip.moe_cpu_swap_modules
          if reg[0] is not self:
              return
@@ -48223,7 +48410,7 @@ index 120582ee..a1ca7119 100644
          if self._split_spares:
              # Promote-on-miss replaces the sweep: the landed transfers take effect ahead of this pass's translates,
              # and the pass is decided once its launches are queued (promote_tick)
-@@ -1107,6 +3033,8 @@ class BlockSparseMLP_CPU:
+@@ -1107,6 +3037,8 @@ class BlockSparseMLP_CPU:
              ps = _split_promote_land(ip, reg)
              ps.decide_rows = self._split_submit_rows
              return
@@ -48232,7 +48419,7 @@ index 120582ee..a1ca7119 100644
          interval = int(os.environ.get("EXL3_MOE_CPU_SWAP_INTERVAL", 128))
          if self._swap_tick_count < interval:
              return
-@@ -1123,35 +3051,51 @@ class BlockSparseMLP_CPU:
+@@ -1123,43 +3055,60 @@ class BlockSparseMLP_CPU:
      def _split_sweep_layer_reset(self):
          self._swap_tick_count = 0
  
@@ -48306,7 +48493,9 @@ index 120582ee..a1ca7119 100644
              if self._split_swap_experts(r_cold, r_hot, mp):
                  nswaps += 1
          if nswaps:
-@@ -1160,6 +3104,7 @@ class BlockSparseMLP_CPU:
+-            if os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"):
++            if _env_flag("EXL3_MOE_CPU_SWAP_VERIFY"):
+                 assert mp.sort().values.equal(torch.arange(self.num_experts)), \
                      f"{self.key}: placement map is not a permutation after sweep"
              self._split_map.copy_(mp.to(self._split_map.device))
          self._split_hist.mul_(0.5)
@@ -48314,6 +48503,15 @@ index 120582ee..a1ca7119 100644
          return nswaps
  
      def _split_swap_experts(self, r_cold, r_hot, mp):
+@@ -1221,7 +3170,7 @@ class BlockSparseMLP_CPU:
+                 if t is not None:
+                     lst[cpu_local].copy_(t)
+ 
+-        if os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"):
++        if _env_flag("EXL3_MOE_CPU_SWAP_VERIFY"):
+             # Read back the promoted slot and compare against the checkpoint (catches any
+             # copy/stream/layout unfaithfulness in the real sweep context)
+             torch.cuda.synchronize()
 diff --git a/exllamav3/modules/dsv4.py b/exllamav3/modules/dsv4.py
 index ebb521bc..71af9995 100644
 --- a/exllamav3/modules/dsv4.py
@@ -50013,7 +50211,7 @@ index a8311244..ccfa9924 100644
          bcm = self.dispatch_cache.get(key)
          if bcm is None:
 diff --git a/exllamav3/modules/mlp.py b/exllamav3/modules/mlp.py
-index bdfeee76..cbd1b260 100644
+index bdfeee76..7affd359 100644
 --- a/exllamav3/modules/mlp.py
 +++ b/exllamav3/modules/mlp.py
 @@ -7,6 +7,7 @@ from torch import nn
@@ -50078,20 +50276,81 @@ index bdfeee76..cbd1b260 100644
  
  
      @override
-@@ -851,8 +869,10 @@ class GatedMLP(Module):
+@@ -820,19 +838,48 @@ class GatedMLP(Module):
+             self.multi_gu[load_slice] = MultiLinear(self.device, [self.gates[load_slice], self.ups[load_slice]])
+ 
+         # Graphed bsz-1 path: fused gate+up mgemm when available, otherwise two separate GEMV
+-        # calls (the unfused configuration the int8-activation GEMV mode prefers)
++        # calls (EXL3 or FP16/BF16-as-FP16 via BC_LinearFP16 so BF16/FP16 shared experts can
++        # still join outer split-MoE CUDA Graphs).
+         # (not with interm_div: the graph has no hook for the pre-activation rescale)
+         self.bc = None
+-        if self.num_slices == 1 and self.interm_div == 1.0 and self.downs[0].inner.bc is not None:
++        d0 = self.downs[0] if self.num_slices == 1 else None
++        def _bc_lin_ok(lin):
++            if lin is None or lin.inner is None or lin.inner.bc is None:
++                return False
++            if lin.pre_scale != 1.0 or lin.post_scale != 1.0 or lin.softcap != 0.0:
++                return False
++            if lin.trim_padded_out and lin.out_features != lin.out_features_unpadded:
++                return False
++            if lin.quant_type == "exl3":
++                return True
++            if lin.quant_type == "fp16":
++                w = getattr(lin.inner, "weight", None)
++                return (
++                    w is not None and w.is_cuda and w.dtype == torch.half and
++                    getattr(lin.inner, "_pinned_store", None) is None
++                )
++            return False
++
++        if (
++            self.num_slices == 1 and
++            self.interm_div == 1.0 and
++            device != torch.device("cpu") and
++            self.interm_dtype in (torch.half, torch.float) and
++            self.out_dtype in (torch.half, torch.float, None) and
++            _bc_lin_ok(d0)
++        ):
+             mgu = self.multi_gu[0]
+             g0, u0 = self.gates[0], self.ups[0]
+             can_separate = (
+                 mgu is None and
+-                g0.quant_type == "exl3" and g0.inner.bc is not None and
+-                u0.quant_type == "exl3" and u0.inner.bc is not None and
+-                g0.out_features == u0.out_features
++                _bc_lin_ok(g0) and _bc_lin_ok(u0) and
++                g0.in_features == self.hidden_size and
++                u0.in_features == self.hidden_size and
++                g0.out_features == u0.out_features and
++                d0.in_features == g0.out_features and
++                d0.out_features == self.hidden_size
+             )
+-            if mgu is not None or can_separate:
++            if (mgu is not None and d0.quant_type == "exl3") or can_separate:
+                 out_f = mgu.out_features if mgu is not None else g0.out_features
+                 self.bsz1_pa_args = [
+                     (device, (2, MAX_BSZN, self.hidden_size), self.interm_dtype, "gu"),
+@@ -851,10 +898,15 @@ class GatedMLP(Module):
                      self.activation_fn == "silu",
                      self.activation_fn == "gelu",
                      self.activation_fn == "relu2",
 -                    g0.inner.bc if mgu is None else None,
 -                    u0.inner.bc if mgu is None else None,
+-                    self.downs[0].inner.bc,
 +                    # gate/up handles are bound in the fused form too, for their runtime LoRA
 +                    # nodes (the fused mgemm reads the pointer tables, not the handles)
 +                    g0.inner.bc if g0.quant_type == "exl3" else None,
 +                    u0.inner.bc if u0.quant_type == "exl3" else None,
-                     self.downs[0].inner.bc,
++                    d0.inner.bc if d0.quant_type == "exl3" else None,
                      self.act_limit,
++                    g0.inner.bc if g0.quant_type == "fp16" else None,
++                    u0.inner.bc if u0.quant_type == "fp16" else None,
++                    d0.inner.bc if d0.quant_type == "fp16" else None,
                  )
-@@ -889,6 +909,18 @@ class GatedMLP(Module):
+ 
+ 
+@@ -889,6 +941,18 @@ class GatedMLP(Module):
          self.load_local(self.device, 0)
  
  
@@ -50110,7 +50369,7 @@ index bdfeee76..cbd1b260 100644
      @override
      def forward(
          self,
-@@ -897,6 +929,8 @@ class GatedMLP(Module):
+@@ -897,6 +961,8 @@ class GatedMLP(Module):
          out_dtype: torch.dtype | None = None
      ) -> torch.Tensor:
          bsz, q_len, dim = x.shape
@@ -50119,7 +50378,7 @@ index bdfeee76..cbd1b260 100644
  
          if self.num_slices == 0:
              d = torch.zeros_like(x, dtype = self.out_dtype)
-@@ -942,12 +976,15 @@ class GatedMLP(Module):
+@@ -942,12 +1008,15 @@ class GatedMLP(Module):
          bsz, q_len, dim = x.shape
          d = None
  
@@ -50137,7 +50396,7 @@ index bdfeee76..cbd1b260 100644
  
              elif self.multi_gu[s] is None or bsz * q_len > 32:
                  g = self.gates[s].forward(x, params)
-@@ -1029,6 +1066,10 @@ class GatedMLP(Module):
+@@ -1029,6 +1098,10 @@ class GatedMLP(Module):
                      1, None, None)
                  g = gu[0].view(bsz, q_len, self.multi_gu[s].out_features)
                  u = gu[1].view(bsz, q_len, self.multi_gu[s].out_features)
@@ -60644,10 +60903,10 @@ index 00000000..a3602809
 +        mlp.unload()
 diff --git a/tests/modules/moe/test_mixed_k_kfc.py b/tests/modules/moe/test_mixed_k_kfc.py
 new file mode 100644
-index 00000000..eb3cd226
+index 00000000..10c7d57e
 --- /dev/null
 +++ b/tests/modules/moe/test_mixed_k_kfc.py
-@@ -0,0 +1,936 @@
+@@ -0,0 +1,1016 @@
 +"""
 +Comprehensive Phase-1 regression suite for EXL3-KFC (per-expert mixed bitrates with mul1 half-rates):
 +1. GPU Decode (exl3_moe_coop_launch_mixed): all 6 KFC rates {2.0, 2.5, 3.0, 3.5, 4.0, 5.0},
@@ -61584,6 +61843,86 @@ index 00000000..eb3cd226
 +    assert not mlp.routed_out_proj_lora
 +    restored1 = mlp.forward(x1, {})
 +    assert torch.equal(restored1, base1)
++
++
++@torch.inference_mode()
++def test_bc_gated_mlp_fp16_parity_and_non_default_stream_graph_capture(device):
++    """Verify BC_GatedMLP with optional BC_LinearFP16 handles (e.g. KFC-v2 BF16 shared_expert):
++    - exact FP16 numerical parity across bsz=1,4,8,16
++    - clean CUDA Graph capture on a fresh non-default stream + repeated replay (guards
++      cublas_handle.cuh against PyTorch <2.12 cudaMallocAsync MemAlloc graph nodes)."""
++    from exllamav3.ext import exllamav3_ext as ext
++    from exllamav3.modules.mlp import MAX_BSZN
++
++    H, I = 512, 256
++    gen = torch.Generator().manual_seed(2026)
++    wg = (torch.randn((H, I), generator = gen) * 0.05).half().to(device).contiguous()
++    wu = (torch.randn((H, I), generator = gen) * 0.05).half().to(device).contiguous()
++    wd = (torch.randn((I, H), generator = gen) * 0.05).half().to(device).contiguous()
++
++    bc = ext.BC_GatedMLP(
++        torch.empty((2, MAX_BSZN, H), dtype = torch.half, device = device),
++        torch.empty((2, MAX_BSZN, I), dtype = torch.half, device = device),
++        torch.empty((1, MAX_BSZN, I), dtype = torch.half, device = device),
++        torch.empty((1, MAX_BSZN, I), dtype = torch.half, device = device),
++        None, None, None,
++        0, False, False,
++        True, False, False,
++        None, None, None,
++        0.0,
++        ext.BC_LinearFP16(wg, None),
++        ext.BC_LinearFP16(wu, None),
++        ext.BC_LinearFP16(wd, None),
++    )
++
++    # 1. Eager parity across bsz=1, 4, 8, 16
++    for n in (1, 4, 8, 16):
++        x = (torch.randn((1, n, H), generator = gen) * 0.1).half().to(device).contiguous()
++        y = torch.empty((1, n, H), dtype = torch.half, device = device)
++        bc.run_bszN(x, y, False)
++        g = torch.matmul(x.view(n, H), wg)
++        u = torch.matmul(x.view(n, H), wu)
++        a = (torch.nn.functional.silu(g.float()) * u.float()).half()
++        ref = torch.matmul(a, wd).view(1, n, H)
++        diff = (y.float() - ref.float()).abs().max().item()
++        assert diff <= 2e-3, f"BC_GatedMLP(fp16) parity failed at n={n}: max_abs_diff={diff}"
++
++    # 2. CUDA Graph capture on a fresh non-default stream + 10 repeated replays
++    x_s = (torch.randn((1, 4, H), generator = gen) * 0.1).half().to(device).contiguous()
++    y_s = torch.empty((1, 4, H), dtype = torch.half, device = device)
++    y_ref = torch.empty_like(y_s)
++    bc.run_bszN(x_s, y_ref, False)
++    torch.cuda.synchronize(device)
++
++    cap_stream = torch.cuda.Stream(device = device)
++    # Warm up cuBLAS handle on default stream before capture (mirrors BC_BlockSparseMLP)
++    with torch.cuda.stream(cap_stream):
++        bc.run_bszN(x_s, y_s, False)
++    cap_stream.synchronize()
++
++    g_graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(g_graph, stream = cap_stream):
++        bc.run_bszN(x_s, y_s, False)
++    for _ in range(10):
++        y_s.zero_()
++        g_graph.replay()
++    torch.cuda.synchronize(device)
++    assert torch.equal(y_s, y_ref), "BC_GatedMLP(fp16) graph replay diverged from eager"
++
++
++def test_block_sparse_mlp_cpu_env_flag(monkeypatch):
++    """Verify _env_flag treats '0'/'false'/'off'/empty as False rather than Python-truthy strings."""
++    from exllamav3.modules.block_sparse_mlp_cpu import _env_flag
++
++    key = "EXL3_TEST_DUMMY_BOOL_FLAG"
++    monkeypatch.delenv(key, raising = False)
++    assert not _env_flag(key)
++    for val in ("", "0", " 0 ", "false", "FALSE", "off", "Off"):
++        monkeypatch.setenv(key, val)
++        assert not _env_flag(key), f"Expected False for {val!r}"
++    for val in ("1", "true", "yes", "2"):
++        monkeypatch.setenv(key, val)
++        assert _env_flag(key), f"Expected True for {val!r}"
 diff --git a/tests/modules/moe/test_shared_expert_schedule.py b/tests/modules/moe/test_shared_expert_schedule.py
 index 981eded2..1be7bcb8 100644
 --- a/tests/modules/moe/test_shared_expert_schedule.py

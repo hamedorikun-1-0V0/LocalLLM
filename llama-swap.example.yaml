@@ -238,12 +238,15 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash-kfc":
-    name: "Qwen4-35B EXL3-KFC-3.50 (256K + DFlash2-V3 混K满血档 · 108+12弹性GPU席)"
-    description: "v0.3.8 Wave-11 混K满血旗舰档 (EXL3-KFC-3.50bpw，锁页内存仅 ~6.95G 较 4.22bpw 省 ~3.8G)：单核 7 档合一 dp4a + 多流 CUDA Graph DAG + 半比特 AVX-VNNI/Split-K + Shadow 零 D2H 影子动态换槽 (60 钉死 + 48 动态槽) + BOOST-03 零重录弹性热槽 (最多补至 120 席) + 变长 INT8 预填去碎片 (16K 3413 tok/s) + 256K QSA 8,6 KV + Vision 按需懒加载 + DFlash2-CN-V3 + 65K 提案头 + split=148"
+    name: "Qwen4-35B EXL3-KFC-v2-3.50 (256K + DFlash2-V3 混K满血档 · 100+12弹性GPU席)"
+    description: "v0.3.8.1 Wave-11 混K满血旗舰档 (EXL3-KFC-v2-3.50bpw：全员>=3.0bpw / 全6-bit注意力 / 原生BF16共享专家接入40层Split CUDA Graph / ng8词嵌入省0.5G显存)：单核 7 档合一 dp4a + 多流 CUDA Graph DAG + 半比特 AVX-VNNI/Split-K + Shadow 零 D2H 影子动态换槽 (52 钉死 + 48 动态槽) + BOOST-03 零重录满额 +12 弹性热槽至 112 席 + 变长 INT8 预填去碎片 (16K 3600+ tok/s) + 256K QSA 8,6 KV + Vision 按需懒加载 + DFlash2-CN-V3 + 65K 提案头 + split=156"
     aliases:
+      - "Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw"
       - "Qwen4-35B-A3B-EXL3-KFC-3.50bpw"
+      - "qwen4-kfc-v2"
+      - "qwen4-dflash-kfc-v2"
       - "qwen4-kfc"
-    useModelName: "Qwen4-35B-A3B-EXL3-KFC-3.50bpw"
+    useModelName: "Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -349,8 +352,8 @@ models:
       --host 127.0.0.1
       --port ${PORT}
       --disable-auth true
-      --model-name Qwen4-35B-A3B-EXL3-KFC-3.50bpw
-      --cpu-moe-split-experts 148
+      --model-name Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw
+      --cpu-moe-split-experts 156
       --cpu-moe-pinned-arena true
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
@@ -361,11 +364,13 @@ models:
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
   "qwen4-dflash-kfc-lora":
-    name: "Qwen4-35B EXL3-KFC-3.50 (256K + DFlash2-V3 + 热插拔LoRA专档 · 0磁盘缓存冲突)"
-    description: "v0.3.8 Wave-11 混K热插拔LoRA专档（与 qwen4-dflash-kfc 同内核参数，按 TabbyAPI 安全守卫传 --disk-cache-dir= 关闭磁盘缓存，支持在 WebUI 或 /v1/lora/load 毫秒级热挂/热卸 PEFT 3D 路由专家输出投影 LoRA，延迟税仅 ~0.11 ms/tok、0 Graph 重录）"
+    name: "Qwen4-35B EXL3-KFC-v2-3.50 (256K + DFlash2-V3 + 热插拔LoRA专档 · 0磁盘缓存冲突)"
+    description: "v0.3.8.1 Wave-11 混K热插拔LoRA专档（基于 EXL3-KFC-v2-3.50bpw 与 qwen4-dflash-kfc 同内核参数，按 TabbyAPI 安全守卫传 --disk-cache-dir= 关闭磁盘缓存，支持在 WebUI 或 /v1/lora/load 毫秒级热挂/热卸 PEFT 3D 路由专家输出投影 LoRA，延迟税仅 ~0.11 ms/tok、0 Graph 重录，split=156）"
     aliases:
+      - "qwen4-kfc-v2-lora"
+      - "qwen4-dflash-kfc-v2-lora"
       - "qwen4-kfc-lora"
-    useModelName: "Qwen4-35B-A3B-EXL3-KFC-3.50bpw"
+    useModelName: "Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw"
     proxy: "http://127.0.0.1:${PORT}"
     checkEndpoint: "/health"
     ttl: 600
@@ -470,9 +475,9 @@ models:
       --host 127.0.0.1
       --port ${PORT}
       --disable-auth true
-      --model-name Qwen4-35B-A3B-EXL3-KFC-3.50bpw
+      --model-name Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw
       --disk-cache-dir=
-      --cpu-moe-split-experts 148
+      --cpu-moe-split-experts 156
       --cpu-moe-pinned-arena true
       --draft-mode model
       --draft-model-dir D:\LocalLLM\models
