@@ -308,7 +308,10 @@ $miRes = New-Object System.Windows.Forms.ToolStripMenuItem("显卡/内存：读�
 $miRes.Enabled = $false
 
 $miLoad256k       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：主力全能 (256K + 原生MTP · 进程内)")
-$miLoadDFlash     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极速全能 (256K + DFlash2 + 提案头v2 · T=1.0 120+ T/s)")
+$miLoadDFlash     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极速全能 (Unbound 4.22 · 256K + DFlash2 + 提案头v2)")
+$miKfc350         = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 3.50 (256K + DFlash2)")
+$miKfc450         = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 4.50 (256K + DFlash2 · 8槽高精度)")
+$miKfcLora        = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 3.50 + LoRA (关闭磁盘缓存)")
 $miLoadDFlashLite = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：省内存极速 (256K + DFlash2 + ColdPool · ~11G 内存)")
 $miLoadLite       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极轻省内存 (128K + ColdPool · 仅 ~8.2G 内存)")
 $miLoadEco        = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：双省游戏共存 (128K · ~6.5G 显存 / ~7.8G 内存)")
@@ -334,6 +337,9 @@ $miExit = New-Object System.Windows.Forms.ToolStripMenuItem("彻底退出（释�
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 [void]$menu.Items.Add($miLoad256k)
 [void]$menu.Items.Add($miLoadDFlash)
+[void]$menu.Items.Add($miKfc350)
+[void]$menu.Items.Add($miKfc450)
+[void]$menu.Items.Add($miKfcLora)
 [void]$menu.Items.Add($miLoadDFlashLite)
 [void]$menu.Items.Add($miLoadLite)
 [void]$menu.Items.Add($miLoadEco)
@@ -412,7 +418,18 @@ function Update-TrayVisuals {
         $tipLine = "LocalLLM：正在加载 $($st.RunningModel)"
     } elseif ($st.RunningState -eq "ready" -and $st.RunningModel) {
         $iconKey = "ready"
-        $label = if ($st.RunningModel -eq "qwen4-256k") { "主力全能 256K+MTP" } elseif ($st.RunningModel -eq "qwen4-dflash") { "极速代码 DFlash2" } elseif ($st.RunningModel -eq "qwen4-dflash-lite") { "省内存代码 DFlash2+ColdPool" } elseif ($st.RunningModel -eq "qwen4-lite") { "极轻省内存 128K+ColdPool" } elseif ($st.RunningModel -eq "qwen4-eco") { "双省游戏共存 6.8G显存" } elseif ($st.RunningModel -eq "qwen4-mini") { "双料极限省电 5.9G显存" } else { $st.RunningModel }
+        $label = switch ($st.RunningModel) {
+            "qwen4-256k" { "主力全能 256K+MTP" }
+            "qwen4-dflash" { "Unbound 4.22 DFlash2" }
+            "qwen4-dflash-kfc" { "KFC v2 3.50" }
+            "qwen4-dflash-kfc-450" { "KFC v2 4.50" }
+            "qwen4-dflash-kfc-lora" { "KFC v2 3.50 + LoRA" }
+            "qwen4-dflash-lite" { "省内存代码 DFlash2+ColdPool" }
+            "qwen4-lite" { "极轻省内存 128K+ColdPool" }
+            "qwen4-eco" { "双省游戏共存 6.8G显存" }
+            "qwen4-mini" { "双料极限省电 5.9G显存" }
+            default { $st.RunningModel }
+        }
         $statusLine = "状态：运行中 · $label（10分钟无对话自动卸载）"
         $tipLine = "LocalLLM：运行中 ($label)"
     } elseif ($st.Paused) {
@@ -448,6 +465,9 @@ function Update-TrayVisuals {
     $canAct = (-not $st.BusyAction) -and $st.ProxyUp
     $miLoad256k.Enabled       = $canAct -and ($st.RunningModel -ne "qwen4-256k")
     $miLoadDFlash.Enabled     = $canAct -and ($st.RunningModel -ne "qwen4-dflash")
+    $miKfc350.Enabled         = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc")
+    $miKfc450.Enabled         = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc-450")
+    $miKfcLora.Enabled        = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc-lora")
     $miLoadDFlashLite.Enabled = $canAct -and ($st.RunningModel -ne "qwen4-dflash-lite")
     $miLoadLite.Enabled       = $canAct -and ($st.RunningModel -ne "qwen4-lite")
     $miLoadEco.Enabled        = $canAct -and ($st.RunningModel -ne "qwen4-eco")
@@ -681,6 +701,18 @@ $miLoad256k.Add_Click({
 
 $miLoadDFlash.Add_Click({
     Invoke-WakeModel -ModelId "qwen4-dflash" -FriendlyName "极速代码 (256K + DFlash2)"
+})
+
+$miKfc350.Add_Click({
+    Invoke-WakeModel -ModelId "qwen4-dflash-kfc" -FriendlyName "KFC v2 3.50"
+})
+
+$miKfc450.Add_Click({
+    Invoke-WakeModel -ModelId "qwen4-dflash-kfc-450" -FriendlyName "KFC v2 4.50"
+})
+
+$miKfcLora.Add_Click({
+    Invoke-WakeModel -ModelId "qwen4-dflash-kfc-lora" -FriendlyName "KFC v2 3.50 + LoRA"
 })
 
 $miLoadDFlashLite.Add_Click({

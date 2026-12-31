@@ -1679,7 +1679,7 @@ index 5576fbdc..ec60e8a0 100644
          self,
          target: Cache,
 diff --git a/exllamav3/cache/qsa.py b/exllamav3/cache/qsa.py
-index d9737c7d..5ba63776 100644
+index d9737c7d..6c38a3b6 100644
 --- a/exllamav3/cache/qsa.py
 +++ b/exllamav3/cache/qsa.py
 @@ -1,32 +1,101 @@
@@ -3096,7 +3096,7 @@ index d9737c7d..5ba63776 100644
      def __init__(
          self,
          config,
-@@ -105,6 +1403,331 @@ class CacheLayer_qsa_quant(QSAPlanes, CacheLayer_quant):
+@@ -105,6 +1403,346 @@ class CacheLayer_qsa_quant(QSAPlanes, CacheLayer_quant):
      ):
          super().__init__(config, attention, cache_id, max_num_tokens, k_bits, v_bits, compand_a)
          self._init_planes(attention, max_num_tokens)
@@ -3105,6 +3105,18 @@ index d9737c7d..5ba63776 100644
 +        self.gpu_qv = None
 +        self.gpu_sk = None
 +        self.gpu_sv = None
++
++    def pinned_capacity_bytes(self) -> int:
++        """Worst-case host allocations for a full quantized, tiered QSA cache layer."""
++        if not self.is_sysmem or not self.qshape_k:
++            return 0
++        from ..util.wddm_vram_guard import pytorch_pinned_alloc_bytes
++        return sum(pytorch_pinned_alloc_bytes(int(np.prod(shape)) * width) for shape, width in (
++            (self.qshape_k, torch.int.itemsize),
++            (self.qshape_v, torch.int.itemsize),
++            (self.qshape_sk, 1 if self.k_nvfp4 else torch.half.itemsize),
++            (self.qshape_sv, 1 if self.v_nvfp4 else torch.half.itemsize),
++        ))
 +
 +    def ensure_cpu_capacity(self, min_pages: int) -> bool:
 +        if not self.is_sysmem or self.qk is None or min_pages <= self._cpu_cap_pages:
@@ -3153,7 +3165,10 @@ index d9737c7d..5ba63776 100644
 +            sv_p = self.sv[0].numel() * self.sv.element_size()
 +            old_total_bytes = old_cap * (qk_p + qv_p + sk_p + sv_p)
 +            if os.name == "nt":
-+                from ..util.wddm_vram_guard import pinned_host_alloc_guard, pytorch_pinned_alloc_bytes
++                from ..util.wddm_vram_guard import pinned_host_alloc_guard, pytorch_pinned_alloc_bytes, pinned_page_capacity
++                # Use the capacity already paid for. Repeated tight growth under
++                # RAM pressure otherwise copies the entire cache every 16 pages.
++                new_cap = pinned_page_capacity(new_cap, self._cpu_total_pages, (qk_p, qv_p, sk_p, sv_p))
 +                pred_new_bytes = (
 +                    pytorch_pinned_alloc_bytes(new_cap * qk_p)
 +                    + pytorch_pinned_alloc_bytes(new_cap * qv_p)
@@ -3526,7 +3541,7 @@ index af510d5b..5b51e2a3 100644
  
  
 diff --git a/exllamav3/cache/recurrent.py b/exllamav3/cache/recurrent.py
-index 46602129..c15bb83f 100644
+index 46602129..3ba06671 100644
 --- a/exllamav3/cache/recurrent.py
 +++ b/exllamav3/cache/recurrent.py
 @@ -1,9 +1,24 @@
@@ -3886,19 +3901,16 @@ index 46602129..c15bb83f 100644
              assert self.current_size >= 0, "Not enough space in cache for single state"
              pt = self.pagetable
  
-@@ -320,15 +557,37 @@ class RecurrentCache(OrderedDict):
+@@ -320,15 +557,34 @@ class RecurrentCache(OrderedDict):
                  popped = self.pop(popped_key)
                  self.metrics["stash_evictions_stranded"] += 1
              else:
 -                popped_key, popped = self.popitem(last = False)
 +                # Prefer evicting the oldest unpinned checkpoint so active jobs' prompt-end anchors survive
 +                # long prefills and multi-turn concurrency; fall back to oldest pinned only if everything is pinned.
-+                unpinned_key = None
-+                if self.pinned_keys:
-+                    for k in self:
-+                        if k not in self.pinned_keys:
-+                            unpinned_key = k
-+                            break
++                # An empty pin set means every historical checkpoint can be
++                # evicted. Skipping the search would bypass the RAM budget.
++                unpinned_key = next((k for k in self if k not in self.pinned_keys), None)
 +                if unpinned_key is not None:
 +                    popped_key = unpinned_key
 +                    popped = self.pop(popped_key)
@@ -3925,7 +3937,7 @@ index 46602129..c15bb83f 100644
          deferred = state is not None and self.pipeline is not None and self.pipeline.busy
          if deferred:
              stashed = self.pipeline.stash(state, owner)
-@@ -336,6 +595,7 @@ class RecurrentCache(OrderedDict):
+@@ -336,6 +592,7 @@ class RecurrentCache(OrderedDict):
              stashed = state.stash()
          self[key] = stashed
          self.update_total_size()
@@ -3933,7 +3945,7 @@ index 46602129..c15bb83f 100644
          if deferred:
              self.unwritten.append((key, stashed))
          elif persist and self.disk_tier is not None and is_content_hash(key):
-@@ -358,6 +618,8 @@ class RecurrentCache(OrderedDict):
+@@ -358,6 +615,8 @@ class RecurrentCache(OrderedDict):
              self._release(popped)
          if stranded:
              self.update_total_size()
@@ -3942,7 +3954,7 @@ index 46602129..c15bb83f 100644
          return len(stranded)
  
  
-@@ -380,12 +642,20 @@ class RecurrentCache(OrderedDict):
+@@ -380,12 +639,20 @@ class RecurrentCache(OrderedDict):
              freed += popped["checkpoint_size"]
              self._release_tp(popped)
          self.current_size = 0
@@ -28428,7 +28440,7 @@ index 6c151b41..cd3c3422 100644
  
  // Batch front end: the caller describes a whole deferred pass as one int64 tensor, one row per
 diff --git a/exllamav3/generator/async_generator.py b/exllamav3/generator/async_generator.py
-index 47223e22..b8ed0a34 100644
+index 47223e22..254a7d71 100644
 --- a/exllamav3/generator/async_generator.py
 +++ b/exllamav3/generator/async_generator.py
 @@ -2,12 +2,39 @@ from __future__ import annotations
@@ -28471,7 +28483,7 @@ index 47223e22..b8ed0a34 100644
  class AsyncGenerator:
      """
      Async wrapper for dynamic generator. See definition of Generator.
-@@ -16,10 +43,214 @@ class AsyncGenerator:
+@@ -16,10 +43,247 @@ class AsyncGenerator:
          self.generator = Generator(*args, **kwargs)
          self.jobs = {}
          self.error = None
@@ -28483,9 +28495,15 @@ index 47223e22..b8ed0a34 100644
 +        self._pending_cancels = []
 +        self._pending_muts = []
 +        self._idle_pause_count = 0
-+        self._loop = None
++        self._loop = asyncio.get_running_loop()
 +        self._executor = None
 +        self._async_mode = _parse_async_thread_mode()
++        if hasattr(self.generator, "_defer_vram_release"):
++            self.generator._defer_vram_release = (
++                self._async_mode != "off" and
++                os.environ.get("EXL3_VRAM_BACKING_DEFER_RELEASE", "1").strip().lower()
++                not in ("", "0", "false", "off", "no")
++            )
 +        try:
 +            self._async_prefill_min_tokens = max(
 +                1, int(os.environ.get("EXL3_ASYNC_PREFILL_MIN_TOKENS", "1024"))
@@ -28525,16 +28543,46 @@ index 47223e22..b8ed0a34 100644
 +        if err is not None:
 +            async_job.put_result(err)
 +
++    def _latch_error(self, exc):
++        """Run on the event loop. An incomplete eviction invalidates the shared cache."""
++        if self.error is not None:
++            return
++        self.error = exc
++        if asyncio.current_task() is not self.iteration_task:
++            self.iteration_task.cancel()
++        disk = getattr(self.generator, "disk_page_cache", None)
++        if disk is not None:
++            try:
++                disk.abort()
++            except Exception as abort_error:
++                asyncio.get_running_loop().call_exception_handler({
++                    "message": "Failed to abort disk cache after generator failure",
++                    "exception": abort_error,
++                })
++        for async_job in list(self.jobs.values()):
++            async_job.put_result(exc)
++        self.jobs.clear()
++        self._pop_pending()
++
++    def _cancel_locked(self, job, from_worker: bool):
++        # Generator.cancel already treats an absent job as a no-op. A real error
++        # can leave an active job with no consumer and no wakeup to remove it.
++        try:
++            self.generator.cancel(job)
++        except Exception as exc:
++            if from_worker:
++                self._loop.call_soon_threadsafe(self._latch_error, exc)
++            else:
++                self._latch_error(exc)
++            raise
++
 +    def _drain_pending_locked(self, from_worker: bool = False):
 +        cancels, enqs, muts = self._pop_pending()
 +        cancelled_jobs = set()
 +        # Apply queued cancellations before enqueues so freed pages are reusable immediately
 +        for j in cancels:
 +            cancelled_jobs.add(j)
-+            try:
-+                self.generator.cancel(j)
-+            except Exception:
-+                pass
++            self._cancel_locked(j, from_worker)
 +        for async_job in enqs:
 +            if async_job.cancelled or async_job.job in cancelled_jobs:
 +                if from_worker and self._loop is not None:
@@ -28644,23 +28692,20 @@ index 47223e22..b8ed0a34 100644
 +        steps remain. Prevents callers from mutating VRAM/weights while a recently
 +        cancelled prefill chunk or `_pending_cancels` cleanup is still running on `exl3-gen`.
 +        """
-+        while not self._closed and self.error is None:
-+            if not self.jobs and not self._has_pending() and not self.generator.num_remaining_jobs():
-+                break
++        while not self._closed:
++            if self.error is not None:
++                raise self.error
++            if not self.jobs and not self._has_pending():
++                # A worker can have popped the last cancel but still be executing
++                # it. Join its critical section before inspecting the inner queue.
++                remaining = await self.arun_locked(self.generator.num_remaining_jobs)
++                if self.error is not None:
++                    raise self.error
++                if not remaining and not self.jobs and not self._has_pending():
++                    return
 +            if self._has_pending():
-+                asyncio.create_task(self._notify_condition())
++                await self._notify_condition()
 +            await asyncio.sleep(0.005)
-+        if self._closed or self.error is not None:
-+            return
-+        def _drain_and_quiesce():
-+            with self._gen_lock:
-+                if self._has_pending():
-+                    self._drain_pending_locked(from_worker = self._executor is not None)
-+        if self._executor is not None:
-+            loop = asyncio.get_running_loop()
-+            await loop.run_in_executor(self._executor, _drain_and_quiesce)
-+        else:
-+            await asyncio.to_thread(_drain_and_quiesce)
 +
 +    @contextlib.asynccontextmanager
 +    async def pause_idle(self):
@@ -28686,7 +28731,7 @@ index 47223e22..b8ed0a34 100644
          try:
              while True:
                  # Sleep while there is no async work registered. The condition releases its lock while waiting and
-@@ -28,14 +259,17 @@ class AsyncGenerator:
+@@ -28,14 +292,17 @@ class AsyncGenerator:
                      # Wake when the first job arrives or when close() has cancelled the iteration task.
                      # While idle, continue the disk flush in steps (Generator.idle_work). Each step is short, so a
                      # new job waits for at most one step
@@ -28708,7 +28753,7 @@ index 47223e22..b8ed0a34 100644
                          else:
                              await self.condition.wait()
  
-@@ -44,12 +278,20 @@ class AsyncGenerator:
+@@ -44,12 +311,20 @@ class AsyncGenerator:
                  # Delivery must never block: this single task serves every job, so waiting on one stalled
                  # consumer (e.g. a disconnected client that stopped draining its queue) would wedge the whole
                  # generator (issue #227).
@@ -28732,19 +28777,23 @@ index 47223e22..b8ed0a34 100644
  
          except asyncio.CancelledError:
              # Silently return on cancel
-@@ -64,9 +306,10 @@ class AsyncGenerator:
-             disk = getattr(self.generator, "disk_page_cache", None)
-             if disk is not None:
-                 disk.abort()
+@@ -59,14 +334,7 @@ class AsyncGenerator:
+             # If the generator throws an exception it won't pertain to any one ongoing job, so push it to all of
+             # them. The iteration task ends here and the generator is unusable, so record the error and deliver
+             # it to any job enqueued later as well, instead of letting those jobs wait forever on a dead loop.
+-            self.error = e
+-            # The cache contents are not known to be correct now: the disk tier must not keep them
+-            disk = getattr(self.generator, "disk_page_cache", None)
+-            if disk is not None:
+-                disk.abort()
 -            for async_job in self.jobs.values():
-+            for async_job in list(self.jobs.values()):
-                 async_job.put_result(e)
-             self.jobs.clear()
-+            self._pop_pending()
+-                async_job.put_result(e)
+-            self.jobs.clear()
++            self._latch_error(e)
  
      def deliver_results(self, results):
          """
-@@ -93,6 +336,9 @@ class AsyncGenerator:
+@@ -93,6 +361,9 @@ class AsyncGenerator:
                  del self.jobs[job]
  
      def enqueue(self, job: AsyncJob):
@@ -28754,7 +28803,7 @@ index 47223e22..b8ed0a34 100644
          # The iteration task died on a generator exception; surface it to the new job's consumer immediately
          if self.error is not None:
              job.put_result(self.error)
-@@ -102,13 +348,28 @@ class AsyncGenerator:
+@@ -102,13 +373,28 @@ class AsyncGenerator:
          # land in. The sync generator still owns scheduling and serial assignment.
          assert job.job not in self.jobs
          self.jobs[job.job] = job
@@ -28790,7 +28839,7 @@ index 47223e22..b8ed0a34 100644
  
          # Condition.notify_all() must run while holding the condition lock, so schedule a tiny coroutine instead of
          # trying to notify directly from this synchronous method.
-@@ -119,6 +380,7 @@ class AsyncGenerator:
+@@ -119,6 +405,7 @@ class AsyncGenerator:
              self.condition.notify_all()
  
      async def close(self):
@@ -28798,7 +28847,7 @@ index 47223e22..b8ed0a34 100644
          self.iteration_task.cancel()
  
          # Force a re-check of the condition to unlock the loop
-@@ -129,13 +391,22 @@ class AsyncGenerator:
+@@ -129,13 +416,22 @@ class AsyncGenerator:
              pass
  
          # Wake any consumers still parked on job queues; no more results will be produced
@@ -28823,13 +28872,13 @@ index 47223e22..b8ed0a34 100644
  
      async def cancel(self, job: AsyncJob):
          # Remove the underlying Job from the synchronous generator first so no new tokens are produced, then drop
-@@ -148,7 +419,23 @@ class AsyncGenerator:
+@@ -148,7 +444,26 @@ class AsyncGenerator:
          # that produces nothing
          try:
              if self.error is None:
 -                self.generator.cancel(job.job)
 +                if self._executor is None:
-+                    self.generator.cancel(job.job)
++                    self._cancel_locked(job.job, from_worker = False)
 +                elif self._gen_lock.acquire(blocking = False):
 +                    # Worker is currently idle: offload cancel() onto the worker thread so heavy
 +                    # cleanup (_exit_elastic_prefill / on_queue_drained / swap_sweeps / disk flush)
@@ -28839,8 +28888,11 @@ index 47223e22..b8ed0a34 100644
 +                    def _cancel_on_worker():
 +                        with self._gen_lock:
 +                            self._drain_pending_locked(from_worker = True)
-+                            self.generator.cancel(job.job)
-+                    await loop.run_in_executor(self._executor, _cancel_on_worker)
++                            self._cancel_locked(job.job, from_worker = True)
++                    # A disconnect must not discard cleanup queued behind a worker
++                    # that has just begun a new step. Keep the worker future live.
++                    cleanup = loop.run_in_executor(self._executor, _cancel_on_worker)
++                    await asyncio.shield(cleanup)
 +                else:
 +                    with self._pending_lock:
 +                        self._pending_cancels.append(job.job)
@@ -28848,7 +28900,7 @@ index 47223e22..b8ed0a34 100644
          finally:
              if job.job in self.jobs:
                  del self.jobs[job.job]
-@@ -167,8 +454,8 @@ class AsyncJob:
+@@ -167,8 +482,8 @@ class AsyncJob:
          # rate and ends when the job completes or is cancelled, which is the frontend's responsibility on client
          # disconnect.
          self.queue = asyncio.Queue()
@@ -28858,7 +28910,7 @@ index 47223e22..b8ed0a34 100644
  
      def put_result(self, result):
          self.queue.put_nowait(result)
-@@ -198,7 +485,7 @@ class AsyncJob:
+@@ -198,7 +513,7 @@ class AsyncJob:
          call from any coroutine on the generator's event loop. Note that tokens already sampled by the
          shared iteration task but still queued for this consumer precede the injection in the stream.
          """
@@ -28867,7 +28919,7 @@ index 47223e22..b8ed0a34 100644
  
      def set_sampler(self, sampler):
          """
-@@ -206,22 +493,22 @@ class AsyncJob:
+@@ -206,22 +521,22 @@ class AsyncJob:
          generator's event loop, including the body of an `async for` over this job. Results already queued
          for this consumer were sampled before the change.
          """
@@ -29906,7 +29958,7 @@ index c7addf3d..b6c6ac05 100644
 +        )
 +
 diff --git a/exllamav3/generator/generator.py b/exllamav3/generator/generator.py
-index 736f7a51..6775a248 100644
+index 736f7a51..31eeec9d 100644
 --- a/exllamav3/generator/generator.py
 +++ b/exllamav3/generator/generator.py
 @@ -16,7 +16,7 @@ from ..util.memory import malloc_trim
@@ -30139,7 +30191,7 @@ index 736f7a51..6775a248 100644
          self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
          self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
  
-@@ -476,7 +617,178 @@ class Generator:
+@@ -476,7 +617,185 @@ class Generator:
          # leaving the calibrator inert
          self.draft_calibrator = None
          self._draft_conf_round = None
@@ -30227,6 +30279,13 @@ index 736f7a51..6775a248 100644
 +        self._layer_major_chunks_run = 0
 +        _ej = os.environ.get("EXL3_PREFILL_ELASTIC_JUMBO", "0").strip().lower()
 +        self.prefill_elastic_jumbo = _ej not in ("", "0", "false", "off")
++        # The decode boost was already yielded at this point in iterate().
++        # A fully mixed-K model has no further base slabs it can lend.
++        supports_loan = getattr(model, "supports_base_vram_loan", None)
++        if self.prefill_elastic_jumbo and supports_loan is not None and not supports_loan():
++            self.prefill_elastic_jumbo = False
++        self._defer_vram_release = False
++        self._pending_vram_release = None
 +        try:
 +            self.prefill_elastic_min_tokens = max(PAGE_SIZE, int(os.environ.get("EXL3_PREFILL_ELASTIC_MIN_TOKENS", "49152")))
 +        except ValueError:
@@ -30319,7 +30378,7 @@ index 736f7a51..6775a248 100644
              self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
  
          # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)
-@@ -496,6 +808,24 @@ class Generator:
+@@ -496,6 +815,24 @@ class Generator:
              )
              self.sparse_head.benchmark()
  
@@ -30344,7 +30403,7 @@ index 736f7a51..6775a248 100644
  
      def num_remaining_jobs(self):
          return len(self.pending_jobs) + len(self.active_jobs)
-@@ -630,6 +960,8 @@ class Generator:
+@@ -630,6 +967,8 @@ class Generator:
              "alloc_cached_pages": alloc_cached,
              "alloc_tier_pages": alloc_tier,
              "alloc_disk_pages": alloc_disk,
@@ -30353,7 +30412,7 @@ index 736f7a51..6775a248 100644
              "hit_rate": alloc_cached / alloc_prompt if alloc_prompt else None,
              "tier_hit_rate": alloc_tier / alloc_prompt if alloc_prompt else None,
              "disk_hit_rate": alloc_disk / alloc_prompt if alloc_prompt else None,
-@@ -640,16 +972,596 @@ class Generator:
+@@ -640,16 +979,596 @@ class Generator:
          return stats
  
  
@@ -30951,7 +31010,7 @@ index 736f7a51..6775a248 100644
          if num_jobs and not self.num_remaining_jobs():
              self.on_queue_drained()
  
-@@ -704,6 +1616,7 @@ class Generator:
+@@ -704,6 +1623,7 @@ class Generator:
          block tables still depend on the current physical page ordering.
          """
  
@@ -30959,7 +31018,7 @@ index 736f7a51..6775a248 100644
          num_jobs = self.num_remaining_jobs()
  
          if job in self.pending_jobs:
-@@ -715,6 +1628,10 @@ class Generator:
+@@ -715,6 +1635,10 @@ class Generator:
              finally:
                  job.deallocate_pages()
                  self.active_jobs.remove(job)
@@ -30970,7 +31029,7 @@ index 736f7a51..6775a248 100644
          if num_jobs and not self.num_remaining_jobs():
              self.on_queue_drained()
  
-@@ -799,6 +1716,8 @@ class Generator:
+@@ -799,6 +1723,8 @@ class Generator:
              )
          assert self.draft_cache is None or self.draft_cache.initialized, \
              "Draft cache tensors were never allocated. Construct the draft Cache BEFORE calling draft_model.load()"
@@ -30979,7 +31038,7 @@ index 736f7a51..6775a248 100644
  
          results = []
          self.iterate_start_jobs(results)
-@@ -813,27 +1732,429 @@ class Generator:
+@@ -813,27 +1739,416 @@ class Generator:
          prefilling = [job for job in self.active_jobs if not job.is_prefill_done()]
          chunk_size = None
          deferred = []
@@ -31078,7 +31137,10 @@ index 736f7a51..6775a248 100644
 +        lm_active_this_step = False
 +        lm_sub_this_step = 0
 +        if exclusive_prefill and (self._elastic_prefill_active or self.prefill_boost_chunk > self.max_chunk_size or lm_eligible):
-+            try:
+             try:
+-                job.prefill(results, chunk_size)
+-            except Exception as e:
+-                self.reap_failed_job(job, e, results)
 +                dev = self.model.output_device
 +                dev_idx = torch.device(dev).index or 0
 +                free_dev, _ = torch.cuda.mem_get_info(dev)
@@ -31403,30 +31465,14 @@ index 736f7a51..6775a248 100644
 +            if not any(not j.is_prefill_done() for j in self.active_jobs) and self.active_jobs:
 +                self._activate_decode_boost("post_prefill")
 +
-+        # If a heavy prefill temporarily restored WDDM MEM_DECOMMIT'd backing pages, safely
-+        # re-release them once all prefills settle and NVML headroom clears hysteresis (>= 448 MiB).
++        # Re-check pressure at execution time. Async serving coalesces this scan
++        # into an idle window instead of blocking the first output token.
 +        if os.name == "nt" and any_prefill_finished and not any(not j.is_prefill_done() for j in self.active_jobs):
-             try:
--                job.prefill(results, chunk_size)
--            except Exception as e:
--                self.reap_failed_job(job, e, results)
-+                from ..util.vram_backing import vram_commit_release_enabled, get_global_releaser
-+                if vram_commit_release_enabled():
-+                    dev = self.model.output_device
-+                    dev_idx = (torch.device(dev).index or 0) if (dev is not None and torch.device(dev).type == "cuda") else 0
-+                    rep = get_global_releaser().re_release_if_safe(device=dev_idx)
-+                    if rep is not None and rep.ok and rep.decommitted_bytes > 0:
-+                        print(
-+                            f" -- WDDM VRAM commit re-released (post-prefill): "
-+                            f"-{rep.decommitted_bytes / 1048576.0:.1f} MiB ({rep.decommitted_regions} regions)",
-+                            flush=True,
-+                        )
-+            except Exception:
-+                pass
++            self._schedule_vram_release()
  
          # Recurrent checkpoints
          if self.recurrent_cache is not None:
-@@ -846,12 +2167,49 @@ class Generator:
+@@ -846,12 +2161,49 @@ class Generator:
              self.reap_pipeline_failures(results)
  
          # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
@@ -31477,7 +31523,7 @@ index 736f7a51..6775a248 100644
              if self.dflash_draft:
                  draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
              elif self.mtp_draft:
-@@ -869,7 +2227,7 @@ class Generator:
+@@ -869,7 +2221,7 @@ class Generator:
          # Regular generation
          else:
              draft_tokens = None
@@ -31486,7 +31532,7 @@ index 736f7a51..6775a248 100644
                  # Keep the CPU MoE workers polling between plain decode steps: the gap between steps
                  # (sampling, host bookkeeping) outlasts their spin budget, and a napping worker wakes
                  # late for the first CPU layer of every step. Cleared below once no job is active
-@@ -877,12 +2235,22 @@ class Generator:
+@@ -877,12 +2229,22 @@ class Generator:
                  self._decode_hot = True
  
          # Long suffix-match draft over the regular one, when a job is repeating its context
@@ -31510,7 +31556,7 @@ index 736f7a51..6775a248 100644
          if not self.active_jobs and self.draft_model and self.mtp_draft:
              # No draft follows the last verify: let the workers nap
              set_moe_cpu_hot(self.model.config, text = False, draft = False)
-@@ -895,6 +2263,10 @@ class Generator:
+@@ -895,6 +2257,10 @@ class Generator:
              self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
  
          # Visualization
@@ -31521,7 +31567,7 @@ index 736f7a51..6775a248 100644
          if self.visualizer:
              self.update_visualizer()
  
-@@ -918,11 +2290,18 @@ class Generator:
+@@ -918,11 +2284,18 @@ class Generator:
          RAM, in the tensor-parallel ranks too), the CPU page cache tier (cpu_cache_size of pinned memory),
          the pinned staging and draft buffers, and the filter thread pool.
          """
@@ -31540,9 +31586,36 @@ index 736f7a51..6775a248 100644
              if self.recurrent_cache is not None:
                  self.recurrent_cache.pipeline = None
              self.pipeline = None
-@@ -1100,15 +2479,27 @@ class Generator:
+@@ -1099,16 +2472,61 @@ class Generator:
+         return max(1, self.cpu_page_cache.max_slots // 2 - len(self.disk_page_cache.pending_pages))
  
  
++    def _schedule_vram_release(self):
++        from ..util.vram_backing import vram_commit_release_enabled, get_global_releaser
++        if not vram_commit_release_enabled() or not get_global_releaser().can_re_release():
++            return
++        dev = self.model.output_device
++        device = torch.device(dev) if dev is not None else None
++        dev_idx = (device.index or 0) if device is not None and device.type == "cuda" else 0
++        if getattr(self, "_defer_vram_release", False):
++            self._pending_vram_release = dev_idx
++        else:
++            self._try_vram_release(dev_idx)
++
++    @staticmethod
++    def _try_vram_release(dev_idx):
++        from ..util.vram_backing import get_global_releaser
++        try:
++            rep = get_global_releaser().re_release_if_safe(device = dev_idx)
++            if rep is not None and rep.ok and rep.decommitted_bytes > 0:
++                print(
++                    f" -- WDDM VRAM commit re-released (post-prefill): "
++                    f"-{rep.decommitted_bytes / 1048576.0:.1f} MiB ({rep.decommitted_regions} regions)",
++                    flush = True,
++                )
++        except Exception:
++            logger.warning("WDDM backing release skipped", exc_info = True)
++
      def has_idle_work(self) -> bool:
 -        """True if the idle flush stopped early and has more pages to queue"""
 -        return self.disk_page_cache is not None and getattr(self, "_disk_backlog", False)
@@ -31550,6 +31623,7 @@ index 736f7a51..6775a248 100644
 +        return (
 +            (self.disk_page_cache is not None and getattr(self, "_disk_backlog", False))
 +            or bool(getattr(self, "_idle_rebalance_more", False))
++            or getattr(self, "_pending_vram_release", None) is not None
 +        )
  
  
@@ -31559,6 +31633,12 @@ index 736f7a51..6775a248 100644
 -        if self.has_idle_work() and not self.num_remaining_jobs():
 +        """Do one more idle housekeeping step (disk flush or interruptible MoE hot-slot rebalance), if no job is queued."""
 +        if self.num_remaining_jobs():
++            return
++        device = getattr(self, "_pending_vram_release", None)
++        if device is not None:
++            self._pending_vram_release = None
++            self._try_vram_release(device)
++            # The next idle pass can flush or swap. Allow a queued request to run first.
 +            return
 +        if self.disk_page_cache is not None and getattr(self, "_disk_backlog", False):
              self.flush_cache_to_disk(max_pages = self._idle_flush_budget())
@@ -31572,7 +31652,7 @@ index 736f7a51..6775a248 100644
  
  
      @torch.inference_mode()
-@@ -1119,8 +2510,13 @@ class Generator:
+@@ -1119,8 +2537,13 @@ class Generator:
          glibc is retaining from stash/offload churn (issue #277) — sub-threshold residue would otherwise sit
          in the arenas for the whole idle period.
          """
@@ -31587,7 +31667,7 @@ index 736f7a51..6775a248 100644
          if self.disk_page_cache is not None and self.disk_cache_flush_on_idle and \
                  not self.disk_page_cache.write_disabled:
              # Before pruning: a checkpoint stranded in VRAM/RAM terms may be anchored by pages on disk. One
-@@ -1128,7 +2524,7 @@ class Generator:
+@@ -1128,7 +2551,7 @@ class Generator:
              # jobs since the last one have left in VRAM
              self._flush_pass = None
              self.flush_cache_to_disk(max_pages = self._idle_flush_budget())
@@ -31596,7 +31676,7 @@ index 736f7a51..6775a248 100644
              self.pipeline.flush()
          if self.recurrent_cache is not None:
              # The pruned checkpoints' buffers went back to the stash pool; drop them so the RAM
-@@ -1142,12 +2538,23 @@ class Generator:
+@@ -1142,12 +2565,23 @@ class Generator:
          # Dynamic expert placement: apply any pending swap sweep now, between generations —
          # a placement change perturbs the logits slightly (same expert, different device
          # numerics) and must never land mid-stream
@@ -31621,7 +31701,7 @@ index 736f7a51..6775a248 100644
          for job in self.active_jobs:
              job.maybe_stash_recurrent(self.recurrent_cache)
              job.update_rolling_checkpoint()
-@@ -1374,6 +2781,14 @@ class Generator:
+@@ -1374,6 +2808,14 @@ class Generator:
                      kv_positions = kv_seqlens + torch.tensor(offsets, dtype = kv_seqlens.dtype)
              target_states = [job.recurrent_state.target for job in self.active_jobs if job.is_prefill_done()] \
                  if self.target_recurrent else None
@@ -31636,7 +31716,7 @@ index 736f7a51..6775a248 100644
          for idx in range(1 if block else window):
              params = {
                  "target_hidden": temp_hidden,
-@@ -1381,7 +2796,7 @@ class Generator:
+@@ -1381,7 +2823,7 @@ class Generator:
                  "attn_mode": "flash_attn",
                  "block_table": block_index,
                  "cache": self.cache if target_kv else self.draft_cache,
@@ -31645,7 +31725,7 @@ index 736f7a51..6775a248 100644
                  "draft_step": idx,   # heads specialized per depth pick their head from this
                  "sparse_head": self._sparse_flag,
              }
-@@ -1405,7 +2820,6 @@ class Generator:
+@@ -1405,7 +2847,6 @@ class Generator:
              # Without a row from the sparse head, the next step looks the token up in the embedding table,
              # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
              batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
@@ -31653,7 +31733,7 @@ index 736f7a51..6775a248 100644
              # Drafters that re-project their state for the next step hand it back through params
              temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
              draft_conf = params.get("draft_conf")
-@@ -1444,14 +2858,286 @@ class Generator:
+@@ -1444,14 +2885,286 @@ class Generator:
          return self.draft_ids_pinned[:, :window]
  
  
@@ -31940,7 +32020,7 @@ index 736f7a51..6775a248 100644
          for job in self.active_jobs:
              if not job.is_prefill_done(): continue
              max_seq_len = max(
-@@ -1460,9 +3146,105 @@ class Generator:
+@@ -1460,9 +3173,105 @@ class Generator:
                  job.get_max_seq_len() + self.draft_model.config.block_size + 1
              )
              batch_size += 1
@@ -32046,7 +32126,7 @@ index 736f7a51..6775a248 100644
          # The diffusion drafter always runs at its fixed block size; the row ceiling and the dynamic
          # window only truncate the verified part of the drafted block
  
-@@ -1483,15 +3265,23 @@ class Generator:
+@@ -1483,15 +3292,23 @@ class Generator:
                  cache_seqlens[batch] = seq.kv_position
                  batch += 1
  
@@ -32071,7 +32151,7 @@ index 736f7a51..6775a248 100644
          batch_ids = self.draft_input_ids_pinned[:batch_size, :]
          batch_ids.copy_(torch.cat(input_ids_list, dim = 0))
  
-@@ -1503,17 +3293,78 @@ class Generator:
+@@ -1503,17 +3320,78 @@ class Generator:
              "block_table": block_index,
              "cache": self.draft_cache,
              "cache_seqlens": cache_seqlens,
@@ -32157,7 +32237,7 @@ index 736f7a51..6775a248 100644
  
          # Draft models with a confidence head cap the usable draft length per round;
          # 0 means no draft position cleared the threshold, so skip drafting entirely
-@@ -1523,8 +3374,9 @@ class Generator:
+@@ -1523,8 +3401,9 @@ class Generator:
                  return None
              window = min(window, conf_len)
  
@@ -32169,7 +32249,7 @@ index 736f7a51..6775a248 100644
  
          # Confidence-calibrated truncation: cut the batch window at the first position whose
          # drafter confidence falls below the calibrated threshold, taking the longest cut across
-@@ -1532,19 +3384,67 @@ class Generator:
+@@ -1532,19 +3411,67 @@ class Generator:
          # its scores are kept so iterate_gen can label the verified positions afterwards
          draft_conf = params.get("draft_conf")
          if self.draft_calibrator is not None and draft_conf is not None:
@@ -32245,7 +32325,7 @@ index 736f7a51..6775a248 100644
          self.draft_ids_pinned[:batch_size, :window].copy_(new_ids[:batch_size, :window])
          return self.draft_ids_pinned[:, :window]
  
-@@ -1628,6 +3528,42 @@ class Generator:
+@@ -1628,6 +3555,42 @@ class Generator:
                           self.draft_max_rows, rows, limited)
          return limited
  
@@ -32288,7 +32368,7 @@ index 736f7a51..6775a248 100644
      def iterate_hybrid_gen(self, draft_tokens: torch.Tensor | None, H: int):
          """
          Replace the round's draft with hybrid_draft_tokens tokens of suffix-match continuation when some job's
-@@ -1644,23 +3580,65 @@ class Generator:
+@@ -1644,23 +3607,65 @@ class Generator:
              return draft_tokens
          rows = []
          fire = False
@@ -32361,7 +32441,7 @@ index 736f7a51..6775a248 100644
                  continue
              parts = []
              if short is not None and short.shape[-1]:
-@@ -1673,6 +3651,8 @@ class Generator:
+@@ -1673,6 +3678,8 @@ class Generator:
              out[i, fill.shape[-1] :] = fill[-1]
          # The regular drafter's confidence record no longer describes the verified window
          self._draft_conf_round = None
@@ -32370,7 +32450,7 @@ index 736f7a51..6775a248 100644
          self.hybrid_rounds += 1
          return out
  
-@@ -1907,7 +3887,12 @@ class Generator:
+@@ -1907,7 +3914,12 @@ class Generator:
          if self.prev_ids:
              params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
          if self.draft_model:
@@ -32384,7 +32464,7 @@ index 736f7a51..6775a248 100644
          batch_logits = self.model.forward(
              input_ids = batch_ids,
              params = params,
-@@ -1969,6 +3954,11 @@ class Generator:
+@@ -1969,6 +3981,11 @@ class Generator:
                      r -= rp
              return num_rejected
  
@@ -32396,7 +32476,7 @@ index 736f7a51..6775a248 100644
          # Without a draft, each job samples exactly one independent token, so all sampler chains
          # are launched first and the results collected in a second pass: the first collect
          # absorbs the whole GPU tail and the remaining reads are cheap, instead of one full
-@@ -2054,6 +4044,26 @@ class Generator:
+@@ -2054,6 +4071,26 @@ class Generator:
                  if not batchable:
                      continue
                  job_logits = batch_logits[a:b, :, :]
@@ -32423,7 +32503,7 @@ index 736f7a51..6775a248 100644
                  rng_state = job.rng.getstate()
                  staged = []
                  for i in range(W):
-@@ -2066,6 +4076,24 @@ class Generator:
+@@ -2066,6 +4103,24 @@ class Generator:
                  staged_jobs[id(job)] = (staged, rng_state)
              # Also with nothing staged: the serial walk below waits for this pass anyway
              self._sync_verify_pass(batch_logits.device)
@@ -32448,7 +32528,7 @@ index 736f7a51..6775a248 100644
              for idx, (job, a, b) in enumerate(zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:])):
                  if a == b: continue
                  job_logits = batch_logits[a:b, :, :]
-@@ -2173,7 +4201,7 @@ class Generator:
+@@ -2173,7 +4228,7 @@ class Generator:
                              job.prepare_logit_mask()
                              job.prepare_sampling_past_ids()
  
@@ -32457,7 +32537,7 @@ index 736f7a51..6775a248 100644
                      # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
                      # W. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
                      # continues exactly as it would have on the serial loop
-@@ -2195,14 +4223,69 @@ class Generator:
+@@ -2195,14 +4250,69 @@ class Generator:
                              accepted_length - 1,
                          ))
  
@@ -32527,7 +32607,7 @@ index 736f7a51..6775a248 100644
  
          # Update the draft-confidence calibration with this round's verification outcomes (any
          # draft-model mode)
-@@ -2211,6 +4294,8 @@ class Generator:
+@@ -2211,6 +4321,8 @@ class Generator:
              self._draft_conf_round = None
              cal = self.draft_calibrator
              row = 0
@@ -32536,7 +32616,7 @@ index 736f7a51..6775a248 100644
              for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                  if a_idx == b_idx: continue
                  accepted_length = accepted_lengths[row]
-@@ -2219,6 +4304,8 @@ class Generator:
+@@ -2219,6 +4331,8 @@ class Generator:
                  row += 1
                  if id(job) in rewound_jobs:
                      continue
@@ -32545,7 +32625,7 @@ index 736f7a51..6775a248 100644
                  a = accepted_length - 1
                  for i in range(a):
                      cal.add_label(conf[i].item(), True)
-@@ -2227,12 +4314,14 @@ class Generator:
+@@ -2227,12 +4341,14 @@ class Generator:
                      n = len(seq.sequence_ids)
                      tail = seq.sequence_ids.torch_slice(n - 1, n).item()
                      cal.add_label(conf[a].item(), ids_full[a].item() == tail)
@@ -32561,7 +32641,7 @@ index 736f7a51..6775a248 100644
              accepted_idx = 0
              for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
                  if a_idx == b_idx:
-@@ -2246,11 +4335,13 @@ class Generator:
+@@ -2246,11 +4362,13 @@ class Generator:
  
          # Accept new target_hidden if DFlash. DFlash draft models can update their cache from target-model hidden
          # states for the tokens accepted above, keeping draft and target cache layouts aligned.
@@ -32576,7 +32656,7 @@ index 736f7a51..6775a248 100644
              lengths = accepted_lengths
              if self.draft_recurrent:
                  # A row whose pair a checkpoint rewind replaced gets its window from the replay
-@@ -2266,6 +4357,69 @@ class Generator:
+@@ -2266,6 +4384,69 @@ class Generator:
                  params = update_params,
              )
  
@@ -32646,7 +32726,7 @@ index 736f7a51..6775a248 100644
          # Accept new target_hidden if MTP. MTP draft models can update their cache from target-model hidden
          # states for the tokens accepted above, keeping draft and target cache layouts aligned.
          if self.mtp_draft:
-@@ -2313,6 +4467,8 @@ class Generator:
+@@ -2313,6 +4494,8 @@ class Generator:
          for job in completed_jobs + requeuing_jobs:
              if job in requeuing_jobs and self.recurrent_cache is not None:
                  job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
@@ -32655,7 +32735,7 @@ index 736f7a51..6775a248 100644
              job.commit_recurrent_checkpoint()
              job.deallocate_pages()
              self.active_jobs.remove(job)
-@@ -2357,6 +4513,10 @@ class Generator:
+@@ -2357,6 +4540,10 @@ class Generator:
              )
          if job in self.active_jobs:
              self.active_jobs.remove(job)
@@ -32666,7 +32746,7 @@ index 736f7a51..6775a248 100644
          results.append({
              "job": job,
              "serial": job.serial_number,
-@@ -2610,10 +4770,12 @@ class Generator:
+@@ -2610,10 +4797,12 @@ class Generator:
              for r in results:
                  idx = order[r["serial"]]
                  if r["stage"] == "error":
@@ -35927,7 +36007,7 @@ index 84c01f67..d77b64bf 100644
          self.initializer_range = self.read_cfg(float, "initializer_range", 0.02)
  
 diff --git a/exllamav3/model/lora.py b/exllamav3/model/lora.py
-index 1b343ddc..36a3f162 100644
+index 1b343ddc..86331cdf 100644
 --- a/exllamav3/model/lora.py
 +++ b/exllamav3/model/lora.py
 @@ -22,9 +22,10 @@ from __future__ import annotations
@@ -36010,7 +36090,7 @@ index 1b343ddc..36a3f162 100644
          # Load weights
          if weights_path.endswith(".safetensors"):
              raw_tensors = safe_load_file(weights_path, device="cpu")
-@@ -110,8 +146,192 @@ class LoRA:
+@@ -110,8 +146,235 @@ class LoRA:
          loaded = 0
          skipped_keys = []
          tp_skipped = []
@@ -36024,6 +36104,9 @@ index 1b343ddc..36a3f162 100644
 +        # without breaking fused kernels or long-lived Split CUDA Graphs.
 +        consumed_keys: set[str] = set()
 +        out_proj_count = 0
++        projected = []
++        linear_parts = []
++        required_expert_keys = set()
 +        from ..modules.block_sparse_mlp import BlockSparseMLP
 +        mlp_suffix_map: dict[str, tuple[str, BlockSparseMLP] | None] = {}
 +        for mkey, mod in model.modules_dict.items():
@@ -36055,22 +36138,74 @@ index 1b343ddc..36a3f162 100644
 +            w_t = lin.forward(eye, {"use_lora": False}).float().cpu()
 +            return w_t.T  # [out_features, in_features]
 +
-+        def _verify_proj_sign(a_mat: torch.Tensor, u_mat: torch.Tensor, w_mat: torch.Tensor) -> torch.Tensor | None:
-+            p_mat = u_mat.T @ w_mat  # [r, in_features]
-+            r_dim = a_mat.shape[0]
-+            signs = torch.empty(r_dim, dtype=torch.float32)
-+            for j in range(r_dim):
-+                an = a_mat[j].norm().item()
-+                pn = p_mat[j].norm().item()
-+                if an < 1e-8 or pn < 1e-8:
-+                    return None
-+                dot = float((a_mat[j] @ p_mat[j]).item())
-+                cos_j = dot / (an * pn)
-+                ratio_j = an / pn
-+                if abs(cos_j) < 0.90 or not (0.80 <= ratio_j <= 1.25):
-+                    return None
-+                signs[j] = 1.0 if dot >= 0.0 else -1.0
++        def _verify_proj_sign(a: torch.Tensor, projected_weights: torch.Tensor) -> torch.Tensor | None:
++            # Both have shape [experts, rank, in_features]. PEFT projections
++            # computed from the BF16 base differ slightly from quantized W.
++            # Check every row and require one common sign per rank component.
++            an = a.norm(dim=-1)
++            pn = projected_weights.norm(dim=-1)
++            if not bool(((an > 1e-8) & (pn > 1e-8)).all()):
++                return None
++            cosine = (a * projected_weights).sum(-1) / (an * pn)
++            ratio = an / pn
++            signs = cosine[0].sign()
++            if not bool(((cosine * signs >= 0.95) & (ratio >= 0.90) & (ratio <= 1.10)).all()):
++                return None
 +            return signs
++
++        def _project_expert_weights(mlp, basis):
++            """Compute U^T W_e in checkpoint order using one matrix of scratch.
++
++            Never infer the layout from a sample of GPU residents. CPU shadows
++            are read without borrowing an active slot or mutating a graph.
++            """
++            from ..ext import exllamav3_ext as ext
++
++            if mlp.cpu_offload or not mlp.downs:
++                return None
++            E, H, I = mlp.num_experts, mlp.hidden_size, mlp.intermediate_size
++            split = mlp.cpu_split_first
++            mp = getattr(mlp, "_split_mp", None)
++            if mp is None and getattr(mlp, "_split_map", None) is not None:
++                mp = mlp._split_map.cpu().tolist()
++            perm = getattr(mlp, "_split_perm", None) or range(E)
++            u = basis.to(device=mlp.device, dtype=torch.half).contiguous()
++            dst = torch.empty((E, I, u.shape[1]), dtype=u.dtype, device=u.device)
++            scratch = torch.empty((I, H), dtype=u.dtype, device=u.device)
++            for r, orig in enumerate(perm):
++                phys = mp[r] if mp is not None else r
++                if split is None or phys < split:
++                    if not 0 <= phys < len(mlp.downs):
++                        return None
++                    lin = mlp.downs[phys]
++                    inner = lin.inner
++                    if getattr(inner, "bias", None) is not None:
++                        return None
++                    tr = getattr(inner, "trellis", None)
++                    if tr is None or not getattr(inner, "mul1", False) or getattr(inner, "mcg", False):
++                        weight = _linear_weight_matrix(lin)
++                        if weight is None or weight.shape != (H, I):
++                            return None
++                        dst[orig].copy_(weight.T @ basis)
++                        continue
++                    su, sv = inner.suh, inner.svh
++                else:
++                    host, layer = mlp.cpu_host, mlp.cpu_layer_idx
++                    local = phys - split
++                    aux = host.aux[layer]
++                    if aux.get("bias_d") is not None or not 0 <= local < len(aux["suh_d"]):
++                        return None
++                    su, sv = aux["suh_d"][local], aux["svh_d"][local]
++                    tr = host.mapped_down_trellis(layer, local, u.device)
++                    if tr is None:
++                        key = mlp._split_saved[2][orig].key + ".trellis"
++                        tr = mlp.config.stc.get_tensor(key, u.device, no_defer=True, arena=False)
++                if (tr.shape[:2] != (I // 16, H // 16) or I % 128 or H % 128
++                        or su.numel() != I or sv.numel() != H):
++                    return None
++                ext.reconstruct_had_slice(scratch, tr, su, sv, tr.shape[-1] / 16, False, True, 0)
++                torch.mm(scratch, u, out=dst[orig])
++            return dst.float().cpu().transpose(1, 2)
 +
 +        exp_pairs: dict[str, dict[str, str]] = {}
 +        for key in raw_tensors.keys():
@@ -36080,11 +36215,14 @@ index 1b343ddc..36a3f162 100644
 +                    exp_pairs.setdefault(fp, {})[lh] = key
 +
 +        for fp, pair in exp_pairs.items():
-+            if "lora_A" not in pair or "lora_B" not in pair:
-+                continue
 +            mlp_path = fp[:-len(".experts")]
 +            mlp_key, mlp = _find_mlp(mlp_path)
-+            if mlp is None or mlp.device is None or mlp.tp_reduce or mlp.latent_out is not None:
++            if mlp is None:
++                continue
++            required_expert_keys.update(pair.values())
++            if "lora_A" not in pair or "lora_B" not in pair:
++                continue
++            if mlp.device is None or mlp.tp_reduce or mlp.latent_out is not None:
 +                continue
 +            E = int(mlp.num_experts)
 +            H = int(mlp.hidden_size)
@@ -36113,35 +36251,17 @@ index 1b343ddc..36a3f162 100644
 +                continue
 +            U = B0 / norms.unsqueeze(0)  # [H, r_exp]
 +
-+            # Verify A_e == sign * U^T @ W_e on a live GPU expert (handling dynamic slot permutation)
 +            Af = tA.float()
-+            A_Er = Af.view(E, r_exp, I)
-+            A_rE = Af.view(r_exp, E, I)
-+            signs = None
-+            perm = getattr(mlp, "_split_perm", None)
-+            n_gpu_exp = int(mlp.cpu_split_first) if mlp.cpu_split_first is not None else len(mlp.downs)
-+            if n_gpu_exp > 0 and mlp.downs and not mlp.cpu_offload:
-+                slot_g = None
-+                logical_r = None
-+                mp_list = getattr(mlp, "_split_mp", None)
-+                if mp_list is None and getattr(mlp, "_split_map", None) is not None:
-+                    mp_list = mlp._split_map.cpu().tolist()
-+                if mp_list is not None:
-+                    for r_idx, phys in enumerate(mp_list):
-+                        if 0 <= phys < n_gpu_exp and getattr(mlp.downs[phys], "device", None) is not None:
-+                            slot_g = phys
-+                            logical_r = r_idx
-+                            break
-+                elif getattr(mlp.downs[0], "device", None) is not None:
-+                    slot_g = 0
-+                    logical_r = 0
-+                if slot_g is not None:
-+                    e_orig = int(perm[logical_r]) if perm is not None else logical_r
-+                    w_e0 = _linear_weight_matrix(mlp.downs[slot_g])
-+                    if w_e0 is not None and w_e0.shape == (H, I):
-+                        signs = _verify_proj_sign(A_Er[e_orig], U, w_e0)
-+                        if signs is None:
-+                            signs = _verify_proj_sign(A_rE[:, e_orig, :], U, w_e0)
++            if not torch.isfinite(Af).all() or not torch.isfinite(Bf).all():
++                continue
++            expected = _project_expert_weights(mlp, U)
++            if expected is None:
++                continue
++            signs = _verify_proj_sign(Af.reshape(E, r_exp, I), expected)
++            if signs is None:
++                signs = _verify_proj_sign(Af.reshape(r_exp, E, I).transpose(0, 1), expected)
++            if signs is None:
++                continue
 +
 +            # Also check matching shared_expert.down_proj so both can fold into one total_out_proj_lora
 +            sh_a_key = None
@@ -36172,30 +36292,33 @@ index 1b343ddc..36a3f162 100644
 +                    ):
 +                        w_sh = _linear_weight_matrix(sh_downs[0])
 +                        if w_sh is not None and w_sh.shape == (H, sAf.shape[1]):
-+                            sh_signs = _verify_proj_sign(sAf, U, w_sh)
-+                            if sh_signs is not None and (signs is None or torch.equal(sh_signs, signs)):
-+                                signs = sh_signs
-+                                fold_shared = True
-+
-+            if signs is None:
-+                continue
++                            sh_signs = _verify_proj_sign(sAf.unsqueeze(0), (U.T @ w_sh).unsqueeze(0))
++                            fold_shared = (
++                                sh_signs is not None and torch.equal(sh_signs, signs)
++                                and self._module_scaling(sh_prefix, r_exp) == self._module_scaling(fp, r_exp)
++                            )
 +
 +            scaling = self._module_scaling(fp, r_exp)
 +            p_a = (U * signs.unsqueeze(0)).to(torch.float16).to(mlp.device).contiguous()
 +            p_b = (B0.T * scaling).to(torch.float16).to(mlp.device).contiguous()
 +            if fold_shared:
-+                mlp.total_out_proj_lora[self] = (p_a, p_b)
 +                consumed_keys.add(sh_a_key)
 +                consumed_keys.add(sh_b_key)
 +                loaded += 2
-+            else:
-+                mlp.routed_out_proj_lora[self] = (p_a, p_b)
++            projected.append((mlp, fold_shared, p_a, p_b))
 +            consumed_keys.add(pair["lora_A"])
 +            consumed_keys.add(pair["lora_B"])
 +            loaded += 2
 +            out_proj_count += 1
 +            self._out_proj_targets.append(mlp)
 +            self.target_modules[mlp_key] = mlp
++
++        missed = required_expert_keys - consumed_keys
++        if missed:
++            raise ValueError(
++                f"Unsupported or inconsistent routed expert LoRA: {min(missed)}. "
++                "Output-space folding requires a common basis and matching projections for all experts."
++            )
  
          for key, tensor in raw_tensors.items():
 +            if key in consumed_keys:
@@ -36203,7 +36326,7 @@ index 1b343ddc..36a3f162 100644
              # Skip non-LoRA keys (e.g. modules_to_save, original_module)
              if ".lora_A." not in key and ".lora_B." not in key:
                  continue
-@@ -135,6 +355,13 @@ class LoRA:
+@@ -135,6 +398,13 @@ class LoRA:
                      module_key = candidate
                      break
  
@@ -36217,7 +36340,7 @@ index 1b343ddc..36a3f162 100644
              if target is None:
                  skipped_keys.append(key)
                  continue
-@@ -144,23 +371,30 @@ class LoRA:
+@@ -144,23 +414,30 @@ class LoRA:
                  tp_skipped.append(key)
                  continue
  
@@ -36261,10 +36384,29 @@ index 1b343ddc..36a3f162 100644
                  tensor = padded
              elif lora_half == "lora_B" and tensor.shape[1] < target.out_features:
                  padded = torch.zeros(tensor.shape[0], target.out_features, dtype=tensor.dtype)
-@@ -178,10 +412,15 @@ class LoRA:
+@@ -169,19 +446,28 @@ class LoRA:
+ 
+             tensor = tensor.to(target.device)
+ 
+-            # Register on target module
+-            if lora_half == "lora_A":
+-                target.lora_a_tensors[self] = tensor
+-            else:
+-                target.lora_b_tensors[self] = tensor
+-
++            linear_parts.append((target, lora_half, tensor))
              self.target_modules[module_key] = target
              loaded += 1
  
++        # Publish only after all projections were verified and all transfers
++        # succeeded. A rejected adapter must not modify earlier layers.
++        for mlp, fold_shared, p_a, p_b in projected:
++            target_map = mlp.total_out_proj_lora if fold_shared else mlp.routed_out_proj_lora
++            target_map[self] = (p_a, p_b)
++        for target, half, tensor in linear_parts:
++            target_map = target.lora_a_tensors if half == "lora_A" else target.lora_b_tensors
++            target_map[self] = tensor
++
 +        if loaded:
 +            bump_runtime_lora_epoch()
 +
@@ -36278,7 +36420,7 @@ index 1b343ddc..36a3f162 100644
          )
          if skipped_keys:
              print(
-@@ -194,6 +433,36 @@ class LoRA:
+@@ -194,6 +480,36 @@ class LoRA:
                  f"on tensor-parallel sliced modules"
              )
  
@@ -36315,7 +36457,7 @@ index 1b343ddc..36a3f162 100644
      @staticmethod
      def _parse_key(key: str) -> tuple[str | None, str | None]:
          """
-@@ -212,10 +481,25 @@ class LoRA:
+@@ -212,10 +528,25 @@ class LoRA:
                  return ".".join(parts[:j]), p
          return None, None
  
@@ -36345,7 +36487,7 @@ index 1b343ddc..36a3f162 100644
          self.target_modules = {}
 +        self._out_proj_targets = []
 diff --git a/exllamav3/model/model.py b/exllamav3/model/model.py
-index 352a1e36..27c33cea 100644
+index 352a1e36..366298f1 100644
 --- a/exllamav3/model/model.py
 +++ b/exllamav3/model/model.py
 @@ -2,6 +2,7 @@ from __future__ import annotations
@@ -36539,7 +36681,7 @@ index 352a1e36..27c33cea 100644
          if self.pipeline is not None:
              self.pipeline.flush()
          x = self.prepare_inputs(input_ids, params)
-@@ -488,21 +534,450 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -488,21 +534,455 @@ class Model(Model_TPMixin, Model_LSMixin):
  
  
      def unload(self):
@@ -36852,6 +36994,21 @@ index 352a1e36..27c33cea 100644
 +
 +        return total_slots, total_freed
 +
++    def _base_loan_layers(self):
++        """Mixed-K slabs have variable slot layouts and can only yield BOOST slots."""
++        from ..modules import BlockSparseMLP
++        for m in self:
++            if (
++                isinstance(m, BlockSparseMLP)
++                and m.cpu_split_first is not None and m._split_map is not None
++                and not getattr(m, "_split_mixed_k", False)
++                and m.device is not None and torch.device(m.device).type == "cuda"
++            ):
++                yield m
++
++    def supports_base_vram_loan(self) -> bool:
++        return next(self._base_loan_layers(), None) is not None
++
 +    def lend_vram(self, target_bytes: int, min_keep_experts_per_layer: int = 8) -> int:
 +        """
 +        Temporarily lend GPU MoE expert slots back to CPU ColdPool disk streaming so transient
@@ -36865,16 +37022,7 @@ index 352a1e36..27c33cea 100644
 +        if boost_freed >= target_bytes:
 +            return boost_freed
 +        rem_target = target_bytes - boost_freed
-+        from ..modules import BlockSparseMLP
-+        cands = [
-+            m for m in self
-+            if isinstance(m, BlockSparseMLP)
-+            and m.cpu_split_first is not None
-+            and m._split_map is not None
-+            and not getattr(m, "_lent_state", None)
-+            and m.device is not None
-+            and torch.device(m.device).type == "cuda"
-+        ]
++        cands = [m for m in self._base_loan_layers() if not getattr(m, "_lent_state", None)]
 +        if not cands:
 +            return boost_freed
 +        # Compute exact per-layer trellis bytes per expert slot (layers may use mixed bpw)
@@ -36945,9 +37093,9 @@ index 352a1e36..27c33cea 100644
 +        for m, cnt in zip(cands, plan):
 +            if cnt > 0:
 +                freed += m.lend_gpu_slots(cnt)
-+        self.config.stc.close()
-+        gc.collect()
-+        free_mem()
++        if freed > boost_freed:
++            self.config.stc.close()
++            free_mem()  # includes gc.collect()
 +        return freed
 +
 +    def reclaim_vram(self) -> int:
@@ -36976,7 +37124,6 @@ index 352a1e36..27c33cea 100644
 +            else:
 +                restored += m.reclaim_gpu_slots(_prepared = prepared[i])
 +        self.config.stc.close()
-+        gc.collect()
 +        free_mem()
 +        if os.name == "nt":
 +            try:
@@ -36990,7 +37137,7 @@ index 352a1e36..27c33cea 100644
  
      def load_gen(
          self,
-@@ -525,6 +1000,7 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -525,6 +1005,7 @@ class Model(Model_TPMixin, Model_LSMixin):
          autosplit_no_forward: bool = False,
          draft_model: Model | None = None,
          attn_device: torch.device | str | int | None = None,
@@ -36998,7 +37145,7 @@ index 352a1e36..27c33cea 100644
      ):
          """
          Load model, generator function. For regular function, call load() with the same arguments
-@@ -638,6 +1114,19 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -638,6 +1119,19 @@ class Model(Model_TPMixin, Model_LSMixin):
                  f"{self.config.architecture} loads with its target model: pass it as draft_model to the target's "
                  f"load() instead of loading it on its own"
              )
@@ -37018,7 +37165,7 @@ index 352a1e36..27c33cea 100644
          attached = None
          with_draft = draft_model is not None and draft_model.caps.get("load_with_target")
          if with_draft:
-@@ -667,7 +1156,17 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -667,11 +1161,31 @@ class Model(Model_TPMixin, Model_LSMixin):
              # interpreter, torch, the checkpoint index) overlaps the first modules' loading
              # instead of holding up the first offloaded layer. It idles if no layer ends up
              # offloaded; unload shuts it down either way
@@ -37037,7 +37184,22 @@ index 352a1e36..27c33cea 100644
              cpu_layers, cpu_split = cpu_budget(self.config.infer_params)
              if cpu_layers or cpu_split:
                  from .moe_cpu_host import MoeCpuHost
-@@ -803,8 +1302,9 @@ class Model(Model_TPMixin, Model_LSMixin):
+-                MoeCpuHost.for_config(self.config)._spawn()
++                host = MoeCpuHost.for_config(self.config)
++                if (os.name == "nt" and comp == "text" and host.pinned and not host.pinned_bytes
++                        and self.cache_weakrefs and torch.cuda.device_count() == 1):
++                    from ..util.wddm_vram_guard import query_wddm_vram, qsa_moe_pin_budget
++                    cap = qsa_moe_pin_budget(
++                        host.pinned_max_bytes, self.cache_weakrefs.values(), query_wddm_vram(0)
++                    )
++                    if cap != host.pinned_max_bytes:
++                        print(f" -- CPU MoE pinned arena: limiting to {cap >> 20} MiB for QSA cache growth")
++                        host.pinned_max_bytes = cap
++                host._spawn()
+ 
+             assert not (bool(reserve_per_device) and bool(use_per_device)), \
+                 "Cannot specify both memory usage and memory reserve."
+@@ -803,8 +1317,9 @@ class Model(Model_TPMixin, Model_LSMixin):
  
              free_mem()
  
@@ -37049,7 +37211,7 @@ index 352a1e36..27c33cea 100644
  
              # Mark every attached cache usable.
              self._mark_caches_initialized()
-@@ -812,6 +1312,28 @@ class Model(Model_TPMixin, Model_LSMixin):
+@@ -812,6 +1327,28 @@ class Model(Model_TPMixin, Model_LSMixin):
              if with_draft:
                  draft_model.output_device = draft_model.modules[-1].device
                  draft_model._mark_caches_initialized()
@@ -37079,10 +37241,17 @@ index 352a1e36..27c33cea 100644
              if freeze:
                  gc.unfreeze()
 diff --git a/exllamav3/model/model_ls.py b/exllamav3/model/model_ls.py
-index 3a23cbb4..d17bef7e 100644
+index 3a23cbb4..f6d75dfd 100644
 --- a/exllamav3/model/model_ls.py
 +++ b/exllamav3/model/model_ls.py
-@@ -93,6 +93,10 @@ class Model_LSMixin(ABC):
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ from typing import Callable
++from contextlib import ExitStack
+ import os
+ import torch
+ 
+@@ -93,6 +94,10 @@ class Model_LSMixin(ABC):
                  if attached_modules:
                      self._load_attached(attached_modules.get(idx, ()), device)
                  progress.update(idx + 1)
@@ -37093,7 +37262,7 @@ index 3a23cbb4..d17bef7e 100644
  
  
      def default_load_shape_dtype(self, chunk_size):
-@@ -167,6 +171,8 @@ class Model_LSMixin(ABC):
+@@ -167,6 +172,8 @@ class Model_LSMixin(ABC):
          # is closed when its remaining headroom no longer covers the largest one seen
          device_budget = {}
          max_transient = {}
@@ -37102,7 +37271,89 @@ index 3a23cbb4..d17bef7e 100644
          # Physical margin on top of the largest measured transient: the measure is per module,
          # while a real forward also carries what the caller keeps live around it (recurrent
          # test states, gathered embeddings, allocator slack), so a device packed to exactly one
-@@ -267,6 +273,7 @@ class Model_LSMixin(ABC):
+@@ -182,40 +189,47 @@ class Model_LSMixin(ABC):
+         # there wherever the block itself lands
+         pinned = [sm for module in modules for sm in module if sm.caps.get("attn_device")]
+         attn_dev = None
+-        if pinned:
+-            attn_dev = torch.device(active_devices[0]) if attn_device is None else torch.device(attn_device)
+-            if attn_dev.type != "cuda" or attn_dev.index not in active_devices:
+-                raise ValueError(f"attn_device {attn_dev} is not one of the split's devices {active_devices}")
+-            i = attn_dev.index
+-            touched_devices.append(i)
+-            if reserve_per_device is not None:
+-                device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
+-            elif use_per_device is not None:
+-                device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
+-            else:
+-                raise RuntimeError("Logic error")
+-            try:
+-                with gc_paused():
+-                    for sm in pinned:
+-                        defer = sm.can_defer_load()
+-                        if defer:
+-                            config.stc.begin_deferred_load()
+-                        sm.load(attn_dev, max_chunk_size = max_chunk_size)
+-                        if defer:
+-                            config.stc.end_deferred_load()
+-            except Exception as e:
+-                config.stc.abort_deferred_load()
+-                if e.__class__.__name__ == "OutOfMemoryError" or "out of memory" in str(e):
+-                    raise RuntimeError(
+-                        f"Insufficient VRAM on {attn_dev} for the {len(pinned)} attention modules pinned there: "
+-                        f"{str(e).splitlines()[0][:200]}"
+-                    ) from e
+-                raise
+-            if verbose:
+-                print(f" -- autosplit: {len(pinned)} pinned modules on {attn_dev}, "
+-                      f"{torch.cuda.memory_allocated(attn_dev) >> 20} MiB allocated")
+-
+-        with ProgressBar(f"Loading (LS)" if progressbar else None, len(modules)) as progress:
++        # A failed load or a closed progress generator must release the same
++        # temporary CUDA limits and recurrent buffers as a completed load.
++        with ExitStack() as cleanup:
++            if recurrent_states is not None:
++                for rs in reversed(recurrent_states):
++                    cleanup.callback(rs.free)
++            cleanup.callback(unset_memory_fraction, touched_devices)
++            if pinned:
++                attn_dev = torch.device(active_devices[0]) if attn_device is None else torch.device(attn_device)
++                if attn_dev.type != "cuda" or attn_dev.index not in active_devices:
++                    raise ValueError(f"attn_device {attn_dev} is not one of the split's devices {active_devices}")
++                i = attn_dev.index
++                touched_devices.append(i)
++                if reserve_per_device is not None:
++                    device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
++                elif use_per_device is not None:
++                    device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
++                else:
++                    raise RuntimeError("Logic error")
++                try:
++                    with gc_paused():
++                        for sm in pinned:
++                            defer = sm.can_defer_load()
++                            if defer:
++                                config.stc.begin_deferred_load()
++                            sm.load(attn_dev, max_chunk_size = max_chunk_size)
++                            if defer:
++                                config.stc.end_deferred_load()
++                except Exception as e:
++                    config.stc.abort_deferred_load()
++                    if e.__class__.__name__ == "OutOfMemoryError" or "out of memory" in str(e):
++                        raise RuntimeError(
++                            f"Insufficient VRAM on {attn_dev} for the {len(pinned)} attention modules pinned there: "
++                            f"{str(e).splitlines()[0][:200]}"
++                        ) from e
++                    raise
++                if verbose:
++                    print(f" -- autosplit: {len(pinned)} pinned modules on {attn_dev}, "
++                          f"{torch.cuda.memory_allocated(attn_dev) >> 20} MiB allocated")
++
++            progress = cleanup.enter_context(ProgressBar("Loading (LS)" if progressbar else None, len(modules)))
+ 
+             for idx, module in enumerate(modules):
+ 
+@@ -267,6 +281,7 @@ class Model_LSMixin(ABC):
  
                          num_exports = len(params.get("export_states") or [])
                          prev_gr_export_next = params.get("_gr_export_next")
@@ -37110,7 +37361,7 @@ index 3a23cbb4..d17bef7e 100644
  
                          # Load module
                          defer = module.can_defer_load()
-@@ -278,7 +285,10 @@ class Model_LSMixin(ABC):
+@@ -278,7 +293,10 @@ class Model_LSMixin(ABC):
                                  config.stc.begin_deferred_load(arena = not pin)
                              module.load(load_device, max_chunk_size = max_chunk_size)
                              if defer:
@@ -37122,7 +37373,7 @@ index 3a23cbb4..d17bef7e 100644
                          if pin:
                              # Before the measuring forward, so the VRAM accounting reflects the
                              # pinned (host-resident) weights
-@@ -327,6 +337,7 @@ class Model_LSMixin(ABC):
+@@ -327,6 +345,7 @@ class Model_LSMixin(ABC):
                              if measure:
                                  i = load_device.index
                                  transient = max(0, torch.cuda.max_memory_allocated(load_device) - alloc_before)
@@ -37130,7 +37381,7 @@ index 3a23cbb4..d17bef7e 100644
                                  # Net growth beyond the output replacing the input: state a hook
                                  # could have allocated in autosplit_prepare instead. Small
                                  # remainders are expected (first-use library workspaces, bounded
-@@ -345,7 +356,7 @@ class Model_LSMixin(ABC):
+@@ -345,7 +364,7 @@ class Model_LSMixin(ABC):
                                  # Models with mixed layer type and dramatically different transient memory requirements
                                  # per layer break the assumption that if layer n fits and subsequently layer n+1 also
                                  # fits, then layer n will continue to work even with the weights of layer n+1 loaded
@@ -37139,7 +37390,7 @@ index 3a23cbb4..d17bef7e 100644
                                      raise torch.cuda.OutOfMemoryError(
                                          f"autosplit: cuda:{i} has no headroom left for the largest "
                                          f"transient measured on it ({max_transient[i] >> 20} MiB)"
-@@ -359,7 +370,7 @@ class Model_LSMixin(ABC):
+@@ -359,7 +378,7 @@ class Model_LSMixin(ABC):
                                  # pool
                                  free_now, _ = device_mem_info(load_device)
                                  reusable = free_now + torch.cuda.memory_reserved(load_device) - \
@@ -37148,7 +37399,7 @@ index 3a23cbb4..d17bef7e 100644
                                  if reusable < max_transient[i] + autosplit_margin:
                                      raise torch.cuda.OutOfMemoryError(
                                          f"autosplit: cuda:{i} has {reusable >> 20} MiB of physical headroom "
-@@ -393,11 +404,36 @@ class Model_LSMixin(ABC):
+@@ -393,11 +412,36 @@ class Model_LSMixin(ABC):
                          # Dereference extra dummy tensors
                          extra_dummy_out_states = None
  
@@ -37185,7 +37436,7 @@ index 3a23cbb4..d17bef7e 100644
                          fail = False
                          progress.update(idx + 1)
  
-@@ -430,6 +466,11 @@ class Model_LSMixin(ABC):
+@@ -430,6 +474,11 @@ class Model_LSMixin(ABC):
                          for am in attached_modules.get(idx, ()):
                              am.config.stc.abort_deferred_load()
                              am.unload()
@@ -37197,7 +37448,24 @@ index 3a23cbb4..d17bef7e 100644
                          dummy_state = None
                          # States the failed attempt exported belong to the module now retried elsewhere
                          if params.get("export_states"):
-@@ -519,18 +560,48 @@ class Model_LSMixin(ABC):
+@@ -455,16 +504,11 @@ class Model_LSMixin(ABC):
+             if generator: yield len(modules), len(modules)
+ 
+             dummy_state = None
+-            unset_memory_fraction(touched_devices)
+             if verbose:
+                 for i in touched_devices:
+                     print(f" -- autosplit: cuda:{i} largest measured transient {max_transient.get(i, 0) >> 20} MiB, "
+                           f"{torch.cuda.mem_get_info(i)[0] >> 20} MiB free after load")
+ 
+-        if recurrent_states is not None:
+-            for rs in recurrent_states:
+-                rs.free()
+-
+         config.stc.close()
+         self.active_devices = active_devices
+ 
+@@ -519,18 +563,48 @@ class Model_LSMixin(ABC):
          return x
  
  
@@ -37253,7 +37521,7 @@ index 3a23cbb4..d17bef7e 100644
  
  
      def forward_ls(
-@@ -538,14 +609,18 @@ class Model_LSMixin(ABC):
+@@ -538,14 +612,18 @@ class Model_LSMixin(ABC):
          x: torch.Tensor,
          params: dict,
      ):
@@ -37341,7 +37609,7 @@ index 32a88ada..22e1a644 100644
 +    except OSError as e:
 +        return None, str(e)
 diff --git a/exllamav3/model/moe_cpu_host.py b/exllamav3/model/moe_cpu_host.py
-index cf70486a..bcc286bb 100644
+index cf70486a..693aba99 100644
 --- a/exllamav3/model/moe_cpu_host.py
 +++ b/exllamav3/model/moe_cpu_host.py
 @@ -1,8 +1,13 @@
@@ -39256,7 +39524,41 @@ index cf70486a..bcc286bb 100644
          if layer_idx not in self.aux or self.specs[layer_idx].get("expert_bytes") is None:
              return False
          chunks = {self.layer_blocks[layer_idx][cpu_local][0]}
-@@ -2007,29 +2888,325 @@ class MoeCpuHost:
+@@ -2003,33 +2884,359 @@ class MoeCpuHost:
+         return all(c < len(self.arena_views) and self.arena_views[c] is not None for c in chunks)
+ 
+ 
++    def mapped_down_trellis(self, layer_idx, cpu_local, device):
++        """Read a CPU expert's down projection for LoRA validation without changing placement.
++
++        Returns None for disk-only slots, unregistered chunks, or a worker still
++        starting up. The caller can then read the original checkpoint instead.
++        """
++        if not self.started or not self.promote_ready(layer_idx, cpu_local):
++            return None
++        spec = self.specs[layer_idx]
++        k, n, rate = spec["proj_dims"]["d"]
++        if spec.get("mixed_k"):
++            gate, up, down = spec["proj_bytes_list"][cpu_local]
++            rates = spec["proj_k_lists"]
++            rate = rates["d"][cpu_local]
++            ks = (rates["g"][cpu_local] if rates.get("g") else None, rates["u"][cpu_local], rate)
++        else:
++            gate, up, down = spec["proj_bytes"]
++            ks = None
++        layout, _ = self._stream_layout(spec, ks)
++        group, planar = layout[2]
++        chunk, offset = self.layer_blocks[layer_idx][cpu_local]
++        begin = (offset + gate + up) // 2
++        src = self.arena_views[chunk][begin : begin + down // 2]
++        packed = src.view(k // 16, n // 16, int(round(16 * rate))).to(device, non_blocking = True)
++        if not group:
++            return packed
++        native = torch.empty_like(packed)
++        _copy_unpacked(native, packed, group, planar)
++        return native
++
+     def _promo_state(self, device):
          key = torch.device(device).index or 0
          P = self._promo.get(key)
          if P is None:
@@ -39585,7 +39887,7 @@ index cf70486a..bcc286bb 100644
          parts, li, off = [], 0, 0
          for name, lin, nb in zip(("g", "u", "d"), linears, (gb, ub, db)):
              if lin is None:
-@@ -2040,48 +3217,77 @@ class MoeCpuHost:
+@@ -2040,48 +3247,77 @@ class MoeCpuHost:
          return parts
  
  
@@ -39688,7 +39990,7 @@ index cf70486a..bcc286bb 100644
          spec = self.specs[layer_idx]
          eb = spec["expert_bytes"]
          ci, off = self.layer_blocks[layer_idx][cpu_local]
-@@ -2093,36 +3299,39 @@ class MoeCpuHost:
+@@ -2093,36 +3329,39 @@ class MoeCpuHost:
          P = self._promo_state(up.trellis.device)
          stream = P["stream"]
          hold = []
@@ -39758,7 +40060,7 @@ index cf70486a..bcc286bb 100644
          return ev
  
  
-@@ -2130,12 +3339,80 @@ class MoeCpuHost:
+@@ -2130,12 +3369,80 @@ class MoeCpuHost:
          """Dynamic placement: replace worker expert `local_idx` of `layer_idx` with the
          checkpoint tensors at `keys` (per-projection prefixes, gate first when gated). The
          caller must have quiesced (full stream sync => job ring drained, worker idle) before
@@ -39840,7 +40142,7 @@ index cf70486a..bcc286bb 100644
      def _coalesced_h2d_arena(self, raw, batch, blocks, exp_b):
          """Issue true async H2D DMAs out of the cudaHostRegister'd arena on the current
          stream (copy_stream). PyTorch tensor.copy_(non_blocking=True) does not recognise
-@@ -2161,6 +3438,93 @@ class MoeCpuHost:
+@@ -2161,6 +3468,93 @@ class MoeCpuHost:
              ext.cuda_memcpy_async(dst_ptr, src_ptr, run_len * exp_b, 1)
              bi += run_len
  
@@ -39934,7 +40236,7 @@ index cf70486a..bcc286bb 100644
      def _order_streamed_experts(self, streamed, counts_h, fused_t):
          """Group streamed experts by execution tier (heavy recon, mid m_tile=64, small)
          while preserving ascending worker-slot order inside each tier so physically
-@@ -2184,7 +3548,7 @@ class MoeCpuHost:
+@@ -2184,7 +3578,7 @@ class MoeCpuHost:
          return heavy + mid64 + small
  
      def _enqueue_stream_batch_dma(self, layer_idx, batch, st, spec, y_device, blocks, pinned_chunks,
@@ -39943,7 +40245,7 @@ index cf70486a..bcc286bb 100644
          """Enqueue one batch's H2D DMA + optional unswizzle on copy_stream and return its wslot."""
          copy_stream = st["copy_stream"]
          ws = self.next_wslot
-@@ -2192,22 +3556,26 @@ class MoeCpuHost:
+@@ -2192,22 +3586,26 @@ class MoeCpuHost:
          self.wseq += 1
          seq = self.wseq
  
@@ -39975,7 +40277,7 @@ index cf70486a..bcc286bb 100644
              job[2] = len(batch)
              job[3] = 0
              job[4] = ws
-@@ -2218,7 +3586,7 @@ class MoeCpuHost:
+@@ -2218,7 +3616,7 @@ class MoeCpuHost:
              self.v_stage_tail[0] = stail + 1
              self.wslot_prev_seq[ws] = seq
  
@@ -39984,7 +40286,7 @@ index cf70486a..bcc286bb 100644
              with torch.cuda.stream(copy_stream):
                  if st["wslot_used"][ws]:
                      copy_stream.wait_event(st["wconsumed_ev"][ws])
-@@ -2226,18 +3594,26 @@ class MoeCpuHost:
+@@ -2226,18 +3624,26 @@ class MoeCpuHost:
                  ext.cuda_memcpy_async(st["vram_slots"][ws].data_ptr(), self.wviews[ws].data_ptr(), nbytes, 1)
                  ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
  
@@ -40020,7 +40322,7 @@ index cf70486a..bcc286bb 100644
              st["wready_ev"][ws].record(copy_stream)
          st["wslot_used"][ws] = True
          return ws
-@@ -2253,8 +3629,143 @@ class MoeCpuHost:
+@@ -2253,8 +3659,143 @@ class MoeCpuHost:
              return self.finish_prefill(pending)
          return partial
  
@@ -40165,7 +40467,7 @@ index cf70486a..bcc286bb 100644
          """
          Two-phase prefill helper. When `defer_compute=True` and streamed experts exist,
          launches the CPU tail (if any) plus the first `num_wslots` batches of async H2D DMA +
-@@ -2262,10 +3773,14 @@ class MoeCpuHost:
+@@ -2262,10 +3803,14 @@ class MoeCpuHost:
          GPU-resident experts overlap the initial H2D latency. Call `finish_prefill(state)`
          after GPU-resident work completes to consume all streamed batches and collect tail.
          """
@@ -40180,7 +40482,7 @@ index cf70486a..bcc286bb 100644
              return self.submit(layer_idx, y, selected_experts, routing_weights), None
  
          with torch.cuda.device(y.device):
-@@ -2282,17 +3797,39 @@ class MoeCpuHost:
+@@ -2282,17 +3827,39 @@ class MoeCpuHost:
                  counts1_h = counts1.tolist()
                  neg, counts_h = counts1_h[0], counts1_h[1:]
              streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"]]
@@ -40221,7 +40523,7 @@ index cf70486a..bcc286bb 100644
              if not defer_compute:
                  return self.finish_prefill(state), None
              return None, state
-@@ -2321,7 +3858,8 @@ class MoeCpuHost:
+@@ -2321,7 +3888,8 @@ class MoeCpuHost:
              recon = BatchReconLayer(
                  pd.get("g"), pd["u"], pd["d"], (False, True), (False, True), (False, True),
                  spec["activation"], spec["act_limit"], device, scales,
@@ -40231,7 +40533,7 @@ index cf70486a..bcc286bb 100644
              st["recon"][layer_idx] = recon
          return recon
  
-@@ -2365,7 +3903,7 @@ class MoeCpuHost:
+@@ -2365,7 +3933,7 @@ class MoeCpuHost:
              if self._stream_fused_t(spec, aux, h):
                  self._stream_fused_bufs(bufs, spec, device)
              recon = self._stream_recon_layer(bufs, layer_idx, spec, aux, device)
@@ -40240,7 +40542,7 @@ index cf70486a..bcc286bb 100644
          r = min(rows, A)
          if dq_sub > 0:
              r = min(r, dq_sub)
-@@ -2375,16 +3913,21 @@ class MoeCpuHost:
+@@ -2375,16 +3943,21 @@ class MoeCpuHost:
          return fixed, max(per_expert, batched)
  
      def _prepare_prefill_streamed(self, layer_idx, y, selected_experts, routing_weights, spec,
@@ -40267,7 +40569,7 @@ index cf70486a..bcc286bb 100644
          offs = [neg]
          for c in counts_h:
              offs.append(offs[-1] + c)
-@@ -2416,27 +3959,150 @@ class MoeCpuHost:
+@@ -2416,27 +3989,150 @@ class MoeCpuHost:
          pd = spec["proj_dims"]
          gb, ub, db = spec["proj_bytes"]
          exp_b = spec["expert_bytes"]
@@ -40429,7 +40731,7 @@ index cf70486a..bcc286bb 100644
  
          return dict(
              layer_idx = layer_idx, y = y, spec = spec, st = st, counts_h = counts_h,
-@@ -2445,9 +4111,76 @@ class MoeCpuHost:
+@@ -2445,9 +4141,76 @@ class MoeCpuHost:
              aux = aux, pd = pd, gb = gb, ub = ub, db = db, exp_b = exp_b,
              gated = gated, abort = abort, blocks = blocks, pinned_chunks = pinned_chunks,
              layout = layout, restore = restore, fused_t = fused_t,
@@ -40507,7 +40809,7 @@ index cf70486a..bcc286bb 100644
      def finish_prefill(self, state, out_ext = None):
          """Phase 2 of overlapped streamed prefill. When `out_ext` ((rows + 1, h) fp32) is
          provided, accumulates directly into it instead of allocating a separate output buffer."""
-@@ -2476,12 +4209,34 @@ class MoeCpuHost:
+@@ -2476,12 +4239,34 @@ class MoeCpuHost:
          restore = state["restore"]
          fused_t = state["fused_t"]
          batches = state["batches"]
@@ -40542,7 +40844,7 @@ index cf70486a..bcc286bb 100644
          with torch.cuda.device(y.device):
              # Reuse caller's fhs_ext when provided (eliminates duplicate out_ext + out-of-place add);
              # otherwise allocate only now (after GPU-resident scratch has been freed)
-@@ -2494,18 +4249,42 @@ class MoeCpuHost:
+@@ -2494,18 +4279,42 @@ class MoeCpuHost:
              recon = self._stream_recon_layer(st, layer_idx, spec, aux, y.device)
              recon_ctx = None
              fbufs = None
@@ -40589,7 +40891,7 @@ index cf70486a..bcc286bb 100644
                  if TUNING.stream_debug:
                      print(f" --   batch L{layer_idx} ws{ws}: {len(batch)} experts, fused_t {fused_t}, "
                            f"n_fused {n_fused}, counts {[counts_h[e] for e in batch]}")
-@@ -2513,15 +4292,15 @@ class MoeCpuHost:
+@@ -2513,15 +4322,15 @@ class MoeCpuHost:
                      base = vslot.data_ptr()
                      tbl = [[] for _ in range(9)]
                      for bi, e, _, _ in per_e:
@@ -40608,7 +40910,7 @@ index cf70486a..bcc286bb 100644
                          tbl[7].append(aux["suh_d"][e].data_ptr())
                          tbl[8].append(aux["svh_d"][e].data_ptr())
                      if not gated:
-@@ -2532,8 +4311,8 @@ class MoeCpuHost:
+@@ -2532,8 +4341,8 @@ class MoeCpuHost:
                      ec = host_to_device(torch.tensor(batch_counts + [0], dtype = torch.long), y.device)
                      tok = torch.cat([seg for _, _, seg, _ in per_e])
                      wts = torch.cat([wseg for _, _, _, wseg in per_e]).half()
@@ -40619,7 +40921,7 @@ index cf70486a..bcc286bb 100644
                      fc = [c for c in batch_counts if c <= fused_t]
                      t1 = sum(1 for c in fc if 16 < c <= 32)
                      t2 = sum(1 for c in fc if c > 32)
-@@ -2559,7 +4338,7 @@ class MoeCpuHost:
+@@ -2559,7 +4368,7 @@ class MoeCpuHost:
                              n_act, None, None, lo, hi, mt, ord_t
                          )
  
@@ -40628,7 +40930,7 @@ index cf70486a..bcc286bb 100644
                  if recon is not None:
                      row_cap = min(recon.max_rows, RECON_ROWS)
                      single = [(bi, e) for bi, e in heavy if counts_h[e] > row_cap]
-@@ -2583,27 +4362,51 @@ class MoeCpuHost:
+@@ -2583,27 +4392,51 @@ class MoeCpuHost:
                      y_ext, tok_ext, w_ext = recon_ctx
                      base = vslot.data_ptr()
                      slot_of = {e: bi for bi, e in heavy}
@@ -40691,7 +40993,7 @@ index cf70486a..bcc286bb 100644
                      idt = torch.float if spec.get("interm_fp32") else torch.half
                      n_e = idx.shape[0]
                      step = dq_sub if (dq_sub > 0 and n_e > dq_sub) else n_e
-@@ -2615,11 +4418,11 @@ class MoeCpuHost:
+@@ -2615,11 +4448,11 @@ class MoeCpuHost:
                              xg = torch.nn.functional.pad(xg, (0, hi - xg.shape[1]))
                          we = wseg[r0:r1].float().unsqueeze(1)
                          if gated:
@@ -40705,7 +41007,7 @@ index cf70486a..bcc286bb 100644
                                               aux["suh_u"][e], aux["svh_u"][e],
                                               aux["bias_u"][e] if aux.get("bias_u") else None,
                                               st["w_scratch"], out_dtype = idt)
-@@ -2628,7 +4431,7 @@ class MoeCpuHost:
+@@ -2628,7 +4461,7 @@ class MoeCpuHost:
                          if gated:
                              del gy
                          del uy
@@ -40714,7 +41016,7 @@ index cf70486a..bcc286bb 100644
                                               aux["suh_d"][e], aux["svh_d"][e],
                                               aux["bias_d"][e] if aux.get("bias_d") else None,
                                               st["w_scratch"], out_dtype = torch.float)
-@@ -2638,17 +4441,14 @@ class MoeCpuHost:
+@@ -2638,17 +4471,14 @@ class MoeCpuHost:
                          out.index_add_(0, idx_s, dy_h)
                          del dy, dy_h
                  st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
@@ -40735,7 +41037,7 @@ index cf70486a..bcc286bb 100644
                  out.index_add_(0, tidx, out_t)
              return out
  
-@@ -2665,6 +4465,38 @@ class MoeCpuHost:
+@@ -2665,6 +4495,38 @@ class MoeCpuHost:
              self.shutdown()
  
      def shutdown(self):
@@ -40774,7 +41076,7 @@ index cf70486a..bcc286bb 100644
          if self.proc is not None:
              try:
                  if self.started and self.shm is not None:
-@@ -2686,18 +4518,31 @@ class MoeCpuHost:
+@@ -2686,18 +4548,31 @@ class MoeCpuHost:
              except Exception:
                  pass
              self.proc = None
@@ -40807,7 +41109,7 @@ index cf70486a..bcc286bb 100644
          cleanupper.unregister_atexit(self.shutdown)
          if self.conn is not None:
              try:
-@@ -2705,9 +4550,12 @@ class MoeCpuHost:
+@@ -2705,9 +4580,12 @@ class MoeCpuHost:
              except Exception:
                  pass
              self.conn = None
@@ -40821,7 +41123,7 @@ index cf70486a..bcc286bb 100644
              except Exception:
                  pass
              # Drop every view over the buffer before closing, or mmap refuses to unmap
-@@ -2715,28 +4563,50 @@ class MoeCpuHost:
+@@ -2715,28 +4593,50 @@ class MoeCpuHost:
              self.wviews = None
              self.sstate = None
              self._dev_bufs = {}
@@ -40874,7 +41176,7 @@ index cf70486a..bcc286bb 100644
              self._arena_pending = None
          if maps:
              import gc
-@@ -2755,6 +4625,12 @@ class MoeCpuHost:
+@@ -2755,6 +4655,12 @@ class MoeCpuHost:
              except Exception:
                  pass
              self.shm = None
@@ -44616,7 +44918,7 @@ index a4a019c7..fa0ce4c0 100644
          storage = 0
          storage += self.q_proj.storage_size()
 diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
-index 7f33fa51..75da4a52 100644
+index 7f33fa51..8b41ce5a 100644
 --- a/exllamav3/modules/block_sparse_mlp.py
 +++ b/exllamav3/modules/block_sparse_mlp.py
 @@ -10,11 +10,12 @@ from . import Module, Linear
@@ -45125,7 +45427,7 @@ index 7f33fa51..75da4a52 100644
      def _bszn_cap(self) -> int:
          # Rows the scratch of the fused decode kernels is sized for: one slot per (row, pick), at most 256
          # slots a launch
-@@ -1140,6 +1483,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1140,6 +1483,21 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
          return ok
  
  
@@ -45133,7 +45435,8 @@ index 7f33fa51..75da4a52 100644
 +    def _apply_out_proj_lora(y: torch.Tensor, lora_map: dict) -> torch.Tensor:
 +        orig_dtype = y.dtype
 +        y2 = y.reshape(-1, y.shape[-1])
-+        y_h = y2 if orig_dtype == torch.half else y2.to(torch.half)
++        # All additive adapters read the same pre-adapter output.
++        y_h = y2.to(torch.half, copy = orig_dtype == torch.half and len(lora_map) > 1)
 +        for p_a, p_b in lora_map.values():
 +            delta = (y_h @ p_a) @ p_b
 +            if orig_dtype == torch.float:
@@ -45146,7 +45449,7 @@ index 7f33fa51..75da4a52 100644
      @override
      def forward(
          self,
-@@ -1147,6 +1504,25 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1147,6 +1505,25 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
          params: dict,
          out_dtype: torch.dtype | None = None
      ) -> torch.Tensor:
@@ -45172,7 +45475,7 @@ index 7f33fa51..75da4a52 100644
  
          if self.alt_residual_channel:
              y = params["residual"].view(-1, self.hidden_size)
-@@ -1159,12 +1535,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1159,12 +1536,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
          # Shape of the routed sum: the experts' width is the latent width in a latent MoE
          eshape = x.shape[:-1] + (self.expert_size,)
  
@@ -45196,7 +45499,7 @@ index 7f33fa51..75da4a52 100644
                  not (params.get("activate_all_experts") or params.get("autosplit_measure") or
                       params.get("tp_warmup") or "capture_sens" in params)
              ):
-@@ -1173,8 +1560,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1173,8 +1561,15 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                      logits, sel, w = cfg.router_logits_bsz1, cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
                  else:
                      logits, sel, w = _routing_buffers(cfg, bsz, y.device)
@@ -45213,7 +45516,7 @@ index 7f33fa51..75da4a52 100644
                  return out if out_dtype is None else out.to(out_dtype)
  
          # Eligibility for the fused decode kernels (bsz 1..MAX_BSZN): computed up front so it
-@@ -1185,100 +1579,224 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1185,100 +1580,224 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
          # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
          bszn_eligible = self.bc is not None and bsz <= self._bszn_max()
  
@@ -45523,7 +45826,7 @@ index 7f33fa51..75da4a52 100644
  
          # Empty slice
          elif self.intermediate_size == 0 or self.num_local_experts == 0:
-@@ -1287,7 +1805,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1287,7 +1806,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
          # Torch/C++/fused path
          elif (
              (bsz >= self.f_threshold and not bszn_eligible) or not self.is_quantized or
@@ -45532,7 +45835,7 @@ index 7f33fa51..75da4a52 100644
              not (self.support_quant_paths or bszn_eligible)
          ):
              # One spare row: the batched reconstruct tier's padding sink (never read back)
-@@ -1323,26 +1841,36 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1323,26 +1842,36 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                  num_tokens, top_k = selected_experts.shape
                  E = self.num_local_experts
  
@@ -45586,7 +45889,7 @@ index 7f33fa51..75da4a52 100644
  
                  # Count how many assignments per expert without a host sync (torch.bincount syncs to size its
                  # output). A token picks each expert at most once, so with no more rows than the fused
-@@ -1351,17 +1879,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1351,17 +1880,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                  # counts back to plan the tiers (one sync per layer), with the planning vectorized so the gap
                  # between the readback and the launches stays short
                  A = flat_expert_local.shape[0]
@@ -45610,7 +45913,7 @@ index 7f33fa51..75da4a52 100644
                      if fused_ok and num_tokens <= self.fused_rows:
                          expert_count_list = None
                          cnt = None
-@@ -1384,9 +1915,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1384,9 +1916,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                          min_rows = self.fused_rows
                          fmask = (cf > 0) & (cf <= self.fused_rows)
                          fused_total = int(cf[fmask].sum())
@@ -45623,7 +45926,7 @@ index 7f33fa51..75da4a52 100644
                          heavy = np.nonzero((cf > lim) & (cf <= recon.max_rows))[0].tolist()
                          if heavy:
                              groups = recon.plan(heavy, lambda e: expert_count_list[e])
-@@ -1419,7 +1951,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1419,7 +1952,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                          starts_np = np.concatenate(([0], np.cumsum(cnt[:-1]))).astype(np.int64)
                          grp_layouts = [recon.layout([expert_count_list[e] for e in grp]) for grp in groups]
                          total_slots = fused_total + sum(rg for _, rg in grp_layouts)
@@ -45634,7 +45937,7 @@ index 7f33fa51..75da4a52 100644
                              wave_mode = True
                              # Pack groups into waves capped at RECON_ROWS (at least 1 group per wave)
                              group_waves = []
-@@ -1585,9 +2119,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1585,9 +2120,23 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                  max_count = 0
                  start = 0
  
@@ -45660,7 +45963,7 @@ index 7f33fa51..75da4a52 100644
                      count = expert_count_list[expert_idx]
                      end = start + count
                      if count <= min_rows or expert_idx in batched:
-@@ -1597,14 +2145,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1597,14 +2146,14 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                      top_x = token_sorted[start:end]
                      w = weight_sorted[start:end].unsqueeze(1)
  
@@ -45677,7 +45980,7 @@ index 7f33fa51..75da4a52 100644
  
                          # DQ path: slab very heavy experts (> dq_sub rows) so single-expert
                          # workspaces stay bounded instead of scaling to full chunk size
-@@ -1638,7 +2186,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1638,7 +2187,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                                  self.bc.run_single_expert_dq(current_state, expert_idx, yh, interm_, interm_a_, out_state_)
                                  del yh, current_state
                                  out_state_.mul_(w_s)
@@ -45686,7 +45989,7 @@ index 7f33fa51..75da4a52 100644
                      else:
                          # Torch path (slabbed by dq_sub for large chunks; dq_sub == 0 during calibration)
                          def mlp(exp_i, xc, tx_cur):
-@@ -1681,7 +2229,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1681,7 +2230,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                              current_state = y.index_select(0, tx_s)
                              current_state = mlp(expert_idx, current_state, tx_s)
                              current_state.mul_(w_s)
@@ -45695,7 +45998,7 @@ index 7f33fa51..75da4a52 100644
                              del current_state
                      start = end
  
-@@ -1699,8 +2247,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1699,8 +2248,20 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
          # quantized configuration that reaches this point has self.bc (it is built whenever the
          # quantized paths apply), so this is the last tier
          else:
@@ -45718,7 +46021,7 @@ index 7f33fa51..75da4a52 100644
              final_hidden_states = self.experts_cfg.out_bszn[:bsz].view(eshape)
              bc_sh_exp = self.bc_sh_exp
  
-@@ -1712,6 +2272,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1712,6 +2273,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
          if cpu_pending is not None and bsz <= self._bszn_max() and self.shared_experts and not bc_sh_exp:
              shared_hidden_states = self.shared_experts.forward(x, params)
  
@@ -45741,7 +46044,7 @@ index 7f33fa51..75da4a52 100644
          # CPU tail partial folds in before the post norms (nonlinear: they must see the
          # complete routed sum). Only pass fhs_ext when present so 4-arg stubs keep working.
          if fhs_ext is not None:
-@@ -1722,12 +2298,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1722,12 +2299,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
              final_hidden_states = self.cpu_split_combine(
                  final_hidden_states, cpu_partial, cpu_pending, eshape
              )
@@ -45758,7 +46061,7 @@ index 7f33fa51..75da4a52 100644
          # The post norms are nonlinear, so under TP their inputs must be complete sums, not
          # per-rank partials: reduce the routed and shared contributions separately before the
          # norms (Gemma4 MoE), after which every rank holds identical complete tensors and the
-@@ -1749,9 +2329,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1749,9 +2330,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
  
          # Shared experts
          if self.shared_experts and not bc_sh_exp:
@@ -45771,7 +46074,7 @@ index 7f33fa51..75da4a52 100644
                  not pre_norm_reduce and self.shared_experts_post_norm is None and
                  final_hidden_states.is_contiguous() and
                  "capture" not in params and "capture_sens" not in params
-@@ -1762,12 +2344,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1762,12 +2345,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                  if not x2.is_contiguous():
                      x2 = x2.contiguous()
                  fhs2 = final_hidden_states.view(1, bsz, self.hidden_size)
@@ -45787,7 +46090,7 @@ index 7f33fa51..75da4a52 100644
                              zs = self.shared_gate.forward(xs, params)
                              ext.add_sigmoid_gate(ys, zs, fhs2[:, r0:r1])
                          else:
-@@ -1784,7 +2366,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1784,7 +2367,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                  if self.shared_experts_post_norm:
                      y = self.shared_experts_post_norm.forward(y, params)
                  if self.shared_gate:
@@ -45796,7 +46099,7 @@ index 7f33fa51..75da4a52 100644
                          z = self.shared_gate.forward(x, params)
                          ext.add_sigmoid_gate(y, z, final_hidden_states)
                      else:
-@@ -1800,6 +2382,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+@@ -1800,6 +2383,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                  (self.intermediate_size > 0 and self.num_local_experts > 0) or bool(self.shared_experts)
              )
  
@@ -45807,10 +46110,10 @@ index 7f33fa51..75da4a52 100644
              final_hidden_states = final_hidden_states.to(out_dtype)
          return final_hidden_states
 diff --git a/exllamav3/modules/block_sparse_mlp_cpu.py b/exllamav3/modules/block_sparse_mlp_cpu.py
-index 120582ee..2b780c75 100644
+index 120582ee..ced41a8b 100644
 --- a/exllamav3/modules/block_sparse_mlp_cpu.py
 +++ b/exllamav3/modules/block_sparse_mlp_cpu.py
-@@ -2,16 +2,21 @@ from __future__ import annotations
+@@ -2,16 +2,51 @@ from __future__ import annotations
  import os
  import torch
  from ..ext import exllamav3_ext as ext
@@ -45818,6 +46121,36 @@ index 120582ee..2b780c75 100644
 +
 +def _env_flag(name: str, default: str = "") -> bool:
 +    return os.environ.get(name, default).strip().lower() not in ("", "0", "false", "off")
++
++
++def _resolve_mixed_dyn_max_k(
++    g_ks: list[float] | None,
++    u_ks: list[float],
++    d_ks: list[float],
++    num_experts: int,
++) -> float:
++    """Resolve EXL3_MOE_MIXED_DYN_MAX_K.
++
++    Default 'auto' keeps 4.0 when at least 60% of a layer's experts are <=4.0 bpw (zero VRAM
++    overhead on 3.50bpw KFC models), and raises to 5.0 otherwise (capped at 5.0 so 6.0bpw slot
++    inflation does not starve BOOST-03). Explicit positive numeric values always override.
++    """
++    raw = os.environ.get("EXL3_MOE_MIXED_DYN_MAX_K", "auto").strip().lower()
++    if raw and raw != "auto":
++        try:
++            v = float(raw)
++            if v > 0.0:
++                return v
++        except ValueError:
++            pass
++    if num_experts <= 0:
++        return 4.0
++    le4 = 0
++    for r in range(num_experts):
++        mk = max(u_ks[r], d_ks[r], g_ks[r] if g_ks is not None else 0.0)
++        if mk <= 4.0:
++            le4 += 1
++    return 4.0 if (le4 * 5 >= num_experts * 3) else 5.0
 +
  
  # Kernel-fused issue/collect for decode-size split jobs (EXL3_MOE_SPLIT_FUSED=0 restores the
@@ -45834,7 +46167,7 @@ index 120582ee..2b780c75 100644
  _sprof = {"issue": [], "wait": []}
  
  def _sprof_wrap(kind, layer, fn):
-@@ -58,13 +63,21 @@ def _expert_stats_path(config, num_experts):
+@@ -58,13 +93,21 @@ def _expert_stats_path(config, num_experts):
      default identity placement costs anyway)"""
      import hashlib
      key = hashlib.sha1(f"{os.path.abspath(config.directory)}|{num_experts}".encode()).hexdigest()[:16]
@@ -45857,7 +46190,7 @@ index 120582ee..2b780c75 100644
  def _expert_stats_load(config, num_experts):
      import json
      try:
-@@ -82,8 +95,11 @@ def save_expert_stats(infer_params):
+@@ -82,8 +125,11 @@ def save_expert_stats(infer_params):
      sample keeps the file's previous entries (it must not overwrite a settled profile); the
      counts themselves are decayed, so the threshold is in decode steps, not hits"""
      import json, tempfile
@@ -45870,7 +46203,7 @@ index 120582ee..2b780c75 100644
          return
      config = reg[0].config
      # The profiles are per expert count, which a draft component sharing the config needn't share
-@@ -91,7 +107,9 @@ def save_expert_stats(infer_params):
+@@ -91,7 +137,9 @@ def save_expert_stats(infer_params):
      for m in reg:
          if m._split_hist is None or getattr(m, "tid2eid_key", None):
              continue
@@ -45881,7 +46214,7 @@ index 120582ee..2b780c75 100644
          if sum(hist) <= 0.0:
              continue
          E = m.num_experts
-@@ -100,9 +118,20 @@ def save_expert_stats(infer_params):
+@@ -100,9 +148,20 @@ def save_expert_stats(infer_params):
          for r, c in enumerate(hist):
              counts[perm[r]] = c
          by_count.setdefault(E, {})[m.key] = counts
@@ -45903,7 +46236,7 @@ index 120582ee..2b780c75 100644
          path = _expert_stats_path(config, E)
          try:
              os.makedirs(os.path.dirname(path), exist_ok = True)
-@@ -137,22 +166,192 @@ def run_pending_swap_sweeps(infer_params):
+@@ -137,22 +196,203 @@ def run_pending_swap_sweeps(infer_params):
      # the ring is drained and the worker idle by construction.
      for d in sorted({m.device.index for m in reg if m.device is not None}):
          torch.cuda.synchronize(d)
@@ -46025,11 +46358,22 @@ index 120582ee..2b780c75 100644
 +        gpu_idx = np.flatnonzero(gpu_mask)
 +        cpu_idx = np.flatnonzero(cpu_mask)
 +        cold_g_r = int(gpu_idx[int(np.argmin(sc_i[gpu_idx]))])
-+        hot_c_r = int(cpu_idx[int(np.argmax(sc_i[cpu_idx]))])
-+        hot_val = float(sc_i[hot_c_r])
 +        cold_val = float(sc_i[cold_g_r])
-+        if hot_val >= min_score and hot_val >= max(cold_val * ratio, cold_val + 0.5):
-+            candidates.append((hot_val - cold_val, i, m, hot_c_r, cold_g_r))
++        threshold = max(min_score, cold_val * ratio, cold_val + 0.5)
++        # Admission must precede the global budget and any eviction. An unpinned
++        # source cannot win a slot or hide the next eligible expert in its layer.
++        while cpu_idx.size:
++            hot_c_r = int(cpu_idx[int(np.argmax(sc_i[cpu_idx]))])
++            hot_val = float(sc_i[hot_c_r])
++            if hot_val < threshold:
++                break
++            if not m._split_free_gpu and not getattr(m, "_split_mixed_shadow", False):
++                if not m._split_free_cpu or not m.cpu_host.promote_ready(m.cpu_layer_idx, m._split_free_cpu[-1]):
++                    break
++            if m.cpu_host.promote_ready(m.cpu_layer_idx, int(mp_i[hot_c_r]) - first):
++                candidates.append((hot_val - cold_val, i, m, hot_c_r, cold_g_r))
++                break
++            cpu_idx = cpu_idx[cpu_idx != hot_c_r]
 +
 +    if not candidates:
 +        return completed, False
@@ -46106,7 +46450,7 @@ index 120582ee..2b780c75 100644
  def register_split_module(infer_params, module):
      """Add a split module to the config's dynamic-placement registry. Its first entry drives the per-step hooks
      (_split_swap_tick), so a draft component sharing the config (an MTP head: loads first, drafts N times) goes last"""
-@@ -189,6 +388,18 @@ _WDDM = os.name == "nt" or os.path.exists("/dev/dxg")
+@@ -189,6 +429,18 @@ _WDDM = os.name == "nt" or os.path.exists("/dev/dxg")
  _PROMOTE_BUDGET = max(0, int(os.environ.get("EXL3_MOE_CPU_PROMOTE_BUDGET", 3 if _WDDM else 6)))
  _PROMOTE_RATIO = 1.5        # a miss is promoted when its decayed count is this many times the victim's
  _PROMOTE_DECAY = 0.98       # per-step decay of the hit counts
@@ -46125,7 +46469,7 @@ index 120582ee..2b780c75 100644
  
  
  class _PromoteState:
-@@ -218,6 +429,19 @@ class _PromoteState:
+@@ -218,6 +470,25 @@ class _PromoteState:
          self.snap_np = self.snap.numpy()
          self.prev = np.zeros((n, e), dtype = np.float32)
          self.busy = np.zeros((n, e), dtype = bool)
@@ -46137,15 +46481,21 @@ index 120582ee..2b780c75 100644
 +                if pin_end > 0:
 +                    self.pinned_mask[i, :pin_end] = True
 +                elig = getattr(m, "_mixed_elig_mask", None)
-+                if elig is not None:
-+                    for r in range(pin_end, m.num_experts):
-+                        if not elig[r]:
-+                            self.pinned_mask[i, r] = True
++                # Mixed-K CPU shadow indices are immutable for the life of this
++                # worker. Exclude unregistered chunks in both host controllers
++                # before ranking. Do not cache a negative during arena setup.
++                host = m.cpu_host
++                ready = getattr(host, "started", False)
++                for r in range(pin_end, m.num_experts):
++                    if (elig is not None and not elig[r]) or (
++                        ready and not host.promote_ready(m.cpu_layer_idx, r - m._split_wfirst)
++                    ):
++                        self.pinned_mask[i, r] = True
 +                self.busy[i, :m.num_experts] |= self.pinned_mask[i, :m.num_experts]
          self.devices = sorted({torch.device(m.device).index or 0 for m in self.modules})
          self.snap_ev = {}
          self.stats = dict(routed = 0, missed = 0, steps = 0, ms = 0.0)
-@@ -242,6 +466,144 @@ class _PromoteState:
+@@ -242,6 +513,144 @@ class _PromoteState:
          self.land_np = self.land.numpy()
          self.land_ev = []
          self.decide_rows = None           # rows of the pass awaiting its decide (see promote_tick)
@@ -46290,7 +46640,7 @@ index 120582ee..2b780c75 100644
  
  
  def promote_tick(ip):
-@@ -255,6 +617,42 @@ def promote_tick(ip):
+@@ -255,6 +664,42 @@ def promote_tick(ip):
      _split_promote_decide(ps, rows)
  
  
@@ -46333,7 +46683,7 @@ index 120582ee..2b780c75 100644
  def _split_promote_land(ip, modules):
      """(1) of the promote-on-miss step for every split module (called from the first module's submit, before any
      layer's selection translate of the pass). Transfers that landed take effect in the map, on the compute stream
-@@ -265,53 +663,139 @@ def _split_promote_land(ip, modules):
+@@ -265,53 +710,139 @@ def _split_promote_land(ip, modules):
      ps = getattr(ip, "moe_cpu_promote_state", None)
      if ps is None or ps.head is not modules[0]:
          ps = ip.moe_cpu_promote_state = _PromoteState(modules)
@@ -46519,7 +46869,7 @@ index 120582ee..2b780c75 100644
          ps.stats["ms"] += time.perf_counter() - t0
      return ps
  
-@@ -325,26 +809,185 @@ def _split_promote_decide(ps, rows):
+@@ -325,26 +856,185 @@ def _split_promote_decide(ps, rows):
      slot's last reader was a previous pass). (4) The worker slots promotions freed take the least-used unrouted
      residents, copied out on the promotion stream; the map flips once the copy has landed (_split_promote_land).
      Every transfer leaves the expert live where it was until its copy is complete, so a route always finds valid
@@ -46663,10 +47013,11 @@ index 120582ee..2b780c75 100644
      if have:
          cur = ps.snap_np.copy()
 -        routed = cur - ps.prev * _PROMOTE_DECAY > 0.5
+-        ps.prev = cur
 +        # The queued snapshot predates last_decay. Its increments were added
 +        # to the previous histogram scaled by the preceding pass's decay.
 +        routed = cur - ps.prev * ps.snapshot_decay > 0.5
-         ps.prev = cur
++        ps.prev[:] = cur  # keep the array behind prev_ptr alive across controller changes
 +    if ps.adaptive:
 +        if is_decode:
 +            resident_pre = ps.mp < ps.first
@@ -46710,7 +47061,7 @@ index 120582ee..2b780c75 100644
          import numpy as np
          resident = ps.mp < ps.first
          quiet = resident & ~routed & ~ps.busy                 # demotion candidates
-@@ -354,34 +997,41 @@ def _split_promote_decide(ps, rows):
+@@ -354,34 +1044,41 @@ def _split_promote_decide(ps, rows):
          if debug:
              ps.stats["routed"] += int(routed.sum())
              ps.stats["missed"] += int((routed & ~resident).sum())
@@ -46764,7 +47115,7 @@ index 120582ee..2b780c75 100644
              if not k:
                  continue
              cand = np.where(quiet[i], ps.prev[i], inf[i])
-@@ -389,18 +1039,29 @@ def _split_promote_decide(ps, rows):
+@@ -389,18 +1086,29 @@ def _split_promote_decide(ps, rows):
              host, first = m.cpu_host, m.cpu_split_first
              dev = torch.device(m.device)
              for r in rs.tolist():
@@ -46799,7 +47150,7 @@ index 120582ee..2b780c75 100644
      if debug:
          st = ps.stats
          st["steps"] += 1
-@@ -439,6 +1100,23 @@ def _split_promote_verify(m, t):
+@@ -439,6 +1147,23 @@ def _split_promote_verify(m, t):
                  fresh = stc.get_tensor(key + "." + tname, live.device, float2half = tname != "trellis")
                  assert torch.equal(fresh, live), f"promote verify failed: {key}.{tname}"
          return
@@ -46823,7 +47174,7 @@ index 120582ee..2b780c75 100644
      spec = host.specs[m.cpu_layer_idx]
      layout, _ = host._stream_layout(spec)
      eb = spec["expert_bytes"]
-@@ -497,6 +1175,196 @@ _EXCLUSIVE = "moe_cpu_split and moe_cpu_offload are mutually exclusive within a
+@@ -497,6 +1222,196 @@ _EXCLUSIVE = "moe_cpu_split and moe_cpu_offload are mutually exclusive within a
  _CPU_GATED_ACTS = ("silu", "gelu", "swiglu_oai", "swiglu_softcap")
  
  
@@ -47020,7 +47371,7 @@ index 120582ee..2b780c75 100644
  class BlockSparseMLP_CPU:
  
      def _cpu_incompatible(self, split: bool) -> str | None:
-@@ -525,10 +1393,75 @@ class BlockSparseMLP_CPU:
+@@ -525,10 +1440,75 @@ class BlockSparseMLP_CPU:
          self._split_spares = 0
          self._split_pending = None
          self._split_submit_rows = 0
@@ -47096,7 +47447,7 @@ index 120582ee..2b780c75 100644
      def cpu_maybe_offload_load(self, device, **kwargs) -> bool:
          """Whole-layer offload claim: when the budget allows and the layer is eligible,
          register the routed experts with the CPU worker instead of loading them; the caller
-@@ -610,26 +1543,144 @@ class BlockSparseMLP_CPU:
+@@ -610,26 +1590,144 @@ class BlockSparseMLP_CPU:
          if self.cpu_split_first is not None and getattr(self, "_split_dynamic", False):
              dev = torch.device(self.device)
              first, spares = self.cpu_split_first, self._split_spares
@@ -47245,7 +47596,7 @@ index 120582ee..2b780c75 100644
              host = getattr(self, "cpu_host", None)
              if host is not None:
                  # The generator waits on the compute stream only: a pass's transfers can still be running
-@@ -650,6 +1701,7 @@ class BlockSparseMLP_CPU:
+@@ -650,6 +1748,7 @@ class BlockSparseMLP_CPU:
                      reg.remove(self)
                  self._split_map = None
                  self._split_hist = None
@@ -47253,7 +47604,7 @@ index 120582ee..2b780c75 100644
                  self._split_pending = None
                  self.config.infer_params.moe_cpu_promote_state = None
          if self.cpu_offload:
-@@ -676,10 +1728,12 @@ class BlockSparseMLP_CPU:
+@@ -676,10 +1775,12 @@ class BlockSparseMLP_CPU:
          if self._split_map is not None:
              self._split_submit_rows = bsz
              self._split_swap_tick()
@@ -47270,7 +47621,7 @@ index 120582ee..2b780c75 100644
          if bsz < self.cpu_host.stream_min_rows:
              # Fused fast path: one kernel does the map translate + staging writes straight
              # into the pinned slot, skipping the whole activation payload (and, downstream,
-@@ -698,16 +1752,22 @@ class BlockSparseMLP_CPU:
+@@ -698,16 +1799,22 @@ class BlockSparseMLP_CPU:
              sel_cpu = self._split_translate(selected_experts)
              return None, self.cpu_host.submit_issue(
                  self.cpu_layer_idx, y, sel_cpu, routing_weights)
@@ -47298,7 +47649,7 @@ index 120582ee..2b780c75 100644
                  all_flat = selected_experts.reshape(-1)
                  all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
                  all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
-@@ -718,15 +1778,24 @@ class BlockSparseMLP_CPU:
+@@ -718,15 +1825,24 @@ class BlockSparseMLP_CPU:
                  cpu_neg = all_h[0] + sum(gpu_list)
                  self._split_prefill_gpu_counts = gpu_list + [gpu_sent]
                  pre_cpu_counts = (cpu_neg, cpu_list)
@@ -47326,7 +47677,7 @@ index 120582ee..2b780c75 100644
          in-place physical-slot translate -- the bsz-1 routing statics are read by captured
          graphs at baked addresses -- and the worker-side selection with -1 sentinels for
          GPU-resident picks); the static split is a tail offset."""
-@@ -744,7 +1813,8 @@ class BlockSparseMLP_CPU:
+@@ -744,7 +1860,8 @@ class BlockSparseMLP_CPU:
              buf = torch.empty(n, dtype = torch.long, device = selected_experts.device)
          sel_cpu = buf.view(selected_experts.shape)
          ext.moe_split_map(
@@ -47336,7 +47687,7 @@ index 120582ee..2b780c75 100644
              buf, self.cpu_split_first)
          return sel_cpu
  
-@@ -771,6 +1841,19 @@ class BlockSparseMLP_CPU:
+@@ -771,6 +1888,19 @@ class BlockSparseMLP_CPU:
          final_hidden_states, cpu_pending = self.cpu_offload_issue(shape, y, selected_experts, routing_weights, params)
          return self.cpu_split_combine(final_hidden_states, None, cpu_pending, shape)
  
@@ -47356,7 +47707,7 @@ index 120582ee..2b780c75 100644
      def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None):
          """Fold the CPU tail partial into the routed sum (stream-ordered: the collect
          enqueues a flag wait ahead of the readback, so the add consumes the worker's output
-@@ -822,19 +1905,42 @@ class BlockSparseMLP_CPU:
+@@ -822,19 +1952,42 @@ class BlockSparseMLP_CPU:
          cpu = torch.device("cpu")
          experts = self.gates + self.ups + self.downs
  
@@ -47407,7 +47758,7 @@ index 120582ee..2b780c75 100644
          def bias_keys(ls):
              has = [(l.key + ".bias") in stc.tensor_file_map for l in ls]
              if any(has) and not all(has):
-@@ -884,13 +1990,13 @@ class BlockSparseMLP_CPU:
+@@ -884,13 +2037,13 @@ class BlockSparseMLP_CPU:
          host = MoeCpuHost.for_config(self.config)
          self.cpu_host = host
          self.cpu_component = comp
@@ -47427,7 +47778,7 @@ index 120582ee..2b780c75 100644
  
          # Small per-expert tensors resident on the GPU for the streamed-prefill dequant path
          # (lists, not stacks: the fetches may be deferred and fill in place)
-@@ -921,9 +2027,11 @@ class BlockSparseMLP_CPU:
+@@ -921,9 +2074,11 @@ class BlockSparseMLP_CPU:
              aux = aux,
              interm_fp32 = self.interm_dtype == torch.float,
              act_limit2 = float(self.act_limit2 or 0.0),
@@ -47440,7 +47791,7 @@ index 120582ee..2b780c75 100644
          return True
  
  
-@@ -941,20 +2049,43 @@ class BlockSparseMLP_CPU:
+@@ -941,20 +2096,43 @@ class BlockSparseMLP_CPU:
          cpu = torch.device("cpu")
          first = self.num_experts - split_k
  
@@ -47493,7 +47844,7 @@ index 120582ee..2b780c75 100644
              if any(has) and not all(has):
                  print(f" !! {self.key}: mixed expert biases, CPU split skipped")
                  return None
-@@ -963,6 +2094,13 @@ class BlockSparseMLP_CPU:
+@@ -963,6 +2141,13 @@ class BlockSparseMLP_CPU:
          if any(c is None for c in checks):
              return False
  
@@ -47507,7 +47858,7 @@ index 120582ee..2b780c75 100644
          # Optional frequency-guided placement (EXL3_MOE_CPU_SPLIT_STATS = json of per-layer
          # selection counts, e.g. from a probe run): permute the expert order hot-to-cold so
          # the offloaded tail holds the least-selected experts. The router weight rows (and
-@@ -971,68 +2109,201 @@ class BlockSparseMLP_CPU:
+@@ -971,68 +2156,200 @@ class BlockSparseMLP_CPU:
          # space. Measured on lfm2.5: the coldest 12/32 experts draw ~8% of selections vs
          # 37.5% uniform, cutting the CPU share per layer ~4.5x
          self._split_perm = None
@@ -47626,10 +47977,9 @@ index 120582ee..2b780c75 100644
 +        spares = 0
 +        tail_el_cnt = 0
 +        if mixed_shadow_cand:
-+            try:
-+                env_dyn_k = float(os.environ.get("EXL3_MOE_MIXED_DYN_MAX_K", "4.0"))
-+            except ValueError:
-+                env_dyn_k = 4.0
++            env_dyn_k = _resolve_mixed_dyn_max_k(
++                g_ks if self.gated else None, u_ks, d_ks, self.num_experts
++            )
 +            dyn_k_gu = min(env_dyn_k, float(max(u_ks)))
 +            dyn_k_d = min(env_dyn_k, float(max(d_ks)))
 +            elig_now = [
@@ -47751,7 +48101,7 @@ index 120582ee..2b780c75 100644
  
          def fetch_aux(ls, suffix, optional = False):
              out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,
-@@ -1049,6 +2320,10 @@ class BlockSparseMLP_CPU:
+@@ -1049,6 +2366,10 @@ class BlockSparseMLP_CPU:
              aux["svh_g"] = fetch_aux(self.gates, ".svh")
              aux["bias_g"] = fetch_aux(self.gates, ".bias", True)
  
@@ -47762,7 +48112,7 @@ index 120582ee..2b780c75 100644
          self.cpu_layer_idx = host.register_layer(
              self.key,
              [l.key for l in self.gates[wfirst:]] if self.gated else [],
-@@ -1061,30 +2336,681 @@ class BlockSparseMLP_CPU:
+@@ -1061,30 +2382,681 @@ class BlockSparseMLP_CPU:
              aux = aux,
              interm_fp32 = self.interm_dtype == torch.float,
              act_limit2 = float(self.act_limit2 or 0.0),
@@ -48455,7 +48805,7 @@ index 120582ee..2b780c75 100644
  
      def _split_swap_tick(self):
          """Dynamic placement sweep trigger: the first registered module counts decode
-@@ -1096,10 +3022,14 @@ class BlockSparseMLP_CPU:
+@@ -1096,10 +3068,14 @@ class BlockSparseMLP_CPU:
          reg = ip.moe_cpu_swap_modules
          if reg[0] is not self:
              return
@@ -48474,7 +48824,7 @@ index 120582ee..2b780c75 100644
          if self._split_spares:
              # Promote-on-miss replaces the sweep: the landed transfers take effect ahead of this pass's translates,
              # and the pass is decided once its launches are queued (promote_tick)
-@@ -1107,6 +3037,8 @@ class BlockSparseMLP_CPU:
+@@ -1107,6 +3083,8 @@ class BlockSparseMLP_CPU:
              ps = _split_promote_land(ip, reg)
              ps.decide_rows = self._split_submit_rows
              return
@@ -48483,7 +48833,7 @@ index 120582ee..2b780c75 100644
          interval = int(os.environ.get("EXL3_MOE_CPU_SWAP_INTERVAL", 128))
          if self._swap_tick_count < interval:
              return
-@@ -1123,43 +3055,60 @@ class BlockSparseMLP_CPU:
+@@ -1123,43 +3101,60 @@ class BlockSparseMLP_CPU:
      def _split_sweep_layer_reset(self):
          self._swap_tick_count = 0
  
@@ -48567,7 +48917,7 @@ index 120582ee..2b780c75 100644
          return nswaps
  
      def _split_swap_experts(self, r_cold, r_hot, mp):
-@@ -1221,7 +3170,7 @@ class BlockSparseMLP_CPU:
+@@ -1221,7 +3216,7 @@ class BlockSparseMLP_CPU:
                  if t is not None:
                      lst[cpu_local].copy_(t)
  
@@ -53315,10 +53665,10 @@ index ce0ddf48..debda36b 100644
                  self.tensor = None
 diff --git a/exllamav3/util/ram_guard.py b/exllamav3/util/ram_guard.py
 new file mode 100644
-index 00000000..2b85da46
+index 00000000..4253d2b4
 --- /dev/null
 +++ b/exllamav3/util/ram_guard.py
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,350 @@
 +"""
 +Unified host physical-RAM headroom guard for 32 GiB consumer Windows/Linux systems (Wave-8 B-8).
 +
@@ -53637,8 +53987,12 @@ index 00000000..2b85da46
 +        projected_deficit = max(0, st.headroom_bytes - ((st.avail_phys or 0) - max(0, incoming_size)))
 +        if projected_deficit <= 0:
 +            return max_size
-+        # Keep at least enough room for the incoming active checkpoint (or 64 MiB floor when feasible)
-+        min_keep = min(max_size, max(incoming_size, 64 << 20))
++        # A small tail edit can invalidate the last full page. Retain the
++        # preceding checkpoint as well while above the host's hard floor.
++        # Large states still get one slot and the configured limit always wins.
++        floor = min(st.headroom_bytes, max(512 << 20, st.headroom_bytes // 2))
++        pair = min(2 * incoming_size, 128 << 20) if (st.avail_phys or 0) >= floor else 0
++        min_keep = min(max_size, max(incoming_size, pair, 64 << 20))
 +        shrunk = max(min_keep, current_size - projected_deficit)
 +        return min(max_size, shrunk)
 +
@@ -53892,10 +54246,10 @@ index 2fa3fff4..f194c228 100644
  g_tensor_cache = GTensorCache()
 diff --git a/exllamav3/util/vram_backing.py b/exllamav3/util/vram_backing.py
 new file mode 100644
-index 00000000..b34aa618
+index 00000000..00e65fa1
 --- /dev/null
 +++ b/exllamav3/util/vram_backing.py
-@@ -0,0 +1,778 @@
+@@ -0,0 +1,864 @@
 +"""
 +Windows WDDM runtime system helpers:
 +  1. disable_power_throttling() (Infernix power_throttling.cpp):
@@ -54049,6 +54403,8 @@ index 00000000..b34aa618
 +# ---------------------------------------------------------------------------
 +
 +_MEM_COMMIT = 0x1000
++_MEM_RESERVE = 0x2000
++_MEM_FREE = 0x10000
 +_MEM_DECOMMIT = 0x4000
 +_MEM_PRIVATE = 0x20000
 +_PAGE_READWRITE = 0x04
@@ -54215,19 +54571,24 @@ index 00000000..b34aa618
 +    qws.restype = wintypes.BOOL
 +
 +    batch_cap = 16384
-+    buf = (_PSAPI_WORKING_SET_EX_INFORMATION * min(n_pages, batch_cap))()
++    # QueryWorkingSetEx uses a pair of pointer-sized fields per page. Fill
++    # and test in native vector operations instead of millions of Python calls.
++    import numpy as np
++    capacity = min(n_pages, batch_cap)
++    buf = (_PSAPI_WORKING_SET_EX_INFORMATION * capacity)()
++    assert ctypes.sizeof(_PSAPI_WORKING_SET_EX_INFORMATION) == 2 * np.dtype(np.uintp).itemsize
++    view = np.frombuffer(buf, dtype=np.uintp).reshape(capacity, 2)
++    addresses = np.arange(capacity, dtype=np.uintp) * page_size
 +    offset = 0
 +    while offset < n_pages:
 +        cnt = min(batch_cap, n_pages - offset)
-+        for i in range(cnt):
-+            buf[i].VirtualAddress = base_addr + (offset + i) * page_size
-+            buf[i].VirtualAttributes = 0
++        np.add(addresses[:cnt], base_addr + offset * page_size, out=view[:cnt, 0])
++        view[:cnt, 1] = 0
 +        ok = qws(hproc, ctypes.byref(buf), cnt * ctypes.sizeof(_PSAPI_WORKING_SET_EX_INFORMATION))
 +        if not ok:
 +            return False
-+        for i in range(cnt):
-+            if buf[i].VirtualAttributes & 1:  # Valid bit set => CPU touched / resident
-+                return False
++        if (view[:cnt, 1] & 1).any():  # Valid bit set => CPU touched / resident
++            return False
 +        offset += cnt
 +    return True
 +
@@ -54243,6 +54604,42 @@ index 00000000..b34aa618
 +    decommitted_regions: int = 0
 +    decommitted_bytes: int = 0
 +    total_held_decommitted_bytes: int = 0
++
++
++def _backing_restore_plan(query, base: int, size: int) -> list[tuple[int, int]] | None:
++    """Validate one tracked allocation before returning its still-reserved runs.
++
++    VirtualQuery stops at state/protection changes, including driver recommits
++    inside the original allocation. A short, fully committed replacement can
++    also reuse its start address. Never write across a change of ownership.
++    None means the range is uncertain and must stay on the retry list.
++    """
++    end = base + size
++    ptr = base
++    missing = []
++    mbi = _MEMORY_BASIC_INFORMATION()
++    while ptr < end:
++        if not query(ctypes.c_void_p(ptr), ctypes.byref(mbi), ctypes.sizeof(mbi)):
++            return None
++        if mbi.BaseAddress != ptr or not mbi.RegionSize:
++            return None
++        if mbi.State == _MEM_FREE:
++            # A decommitted page is MEM_RESERVE. A free run covering the
++            # entire suffix proves the original reservation has gone away,
++            # even if a smaller reservation reused its base. Never commit
++            # that replacement. Ownership fields are undefined on free pages.
++            return None if missing and mbi.RegionSize < end - ptr else []
++        if (mbi.AllocationBase != base or mbi.Type != _MEM_PRIVATE
++                or mbi.AllocationProtect != _BACKING_PROTECT):
++            # A reserved prefix followed by an unknown owner stays pending.
++            return None if missing else []
++        span = min(end - ptr, mbi.RegionSize)
++        if mbi.State == _MEM_RESERVE:
++            missing.append((ptr, span))
++        elif mbi.State != _MEM_COMMIT:
++            return None
++        ptr += span
++    return missing
 +
 +
 +class WddmVramCommitReleaser:
@@ -54261,6 +54658,7 @@ index 00000000..b34aa618
 +        self._baseline_nonlocal_bytes: int | None = None
 +        self._baseline_sg_pinned_bytes: int = 0
 +        self._ever_released: bool = False
++        self._retry_restore = False
 +        self._guard_device: int = 0
 +        self._guard_stop: threading.Event | None = None
 +        self._guard_thread: threading.Thread | None = None
@@ -54295,9 +54693,12 @@ index 00000000..b34aa618
 +                    if stop_ev.is_set() or not self._decommitted:
 +                        return
 +                    dev = self._guard_device
++                    retry = self._retry_restore
 +                try:
-+                    if self.restore_if_pressure(device=dev, reason="wddm_watchdog"):
-+                        return
++                    if retry:
++                        self.restore(reason="retry_failed_restore")
++                    else:
++                        self.restore_if_pressure(device=dev, reason="wddm_watchdog")
 +                except Exception:
 +                    pass
 +
@@ -54441,6 +54842,9 @@ index 00000000..b34aa618
 +            return ReleaseReport(ok=False, reason="not_windows")
 +
 +        with self._lock:
++            if self._retry_restore:
++                return ReleaseReport(ok=False, reason="restore_pending",
++                                     total_held_decommitted_bytes=sum(self._decommitted.values()))
 +            self._ensure_power_callback()
 +            self._guard_device = int(device)
 +            if require_eviction_check and self._eviction_latched:
@@ -54484,7 +54888,9 @@ index 00000000..b34aa618
 +                            total_held_decommitted_bytes=sum(self._decommitted.values()),
 +                        )
 +            except Exception:
-+                pass
++                if require_eviction_check:
++                    return ReleaseReport(ok=False, reason="pressure_check_failed",
++                                         total_held_decommitted_bytes=sum(self._decommitted.values()))
 +            ev_ok, ev_bytes = query_process_wddm_evicted_bytes()
 +            if require_eviction_check and not ev_ok:
 +                return ReleaseReport(ok=False, reason="d3dkmt_unavailable", eviction_check_ok=False)
@@ -54535,6 +54941,9 @@ index 00000000..b34aa618
 +                        and mbi.Protect == _BACKING_PROTECT
 +                        and base == alloc_base
 +                        and region_size >= self.min_region_bytes
++                        # A committed prefix must not replace our record for an
++                        # allocation whose remaining pages may still be reserved.
++                        and region_size >= self._decommitted.get(base, 0)
 +                    ):
 +                        # Re-judge only first-seen regions or addresses that were previously
 +                        # released and re-committed (driver address reuse or explicit restore)
@@ -54562,6 +54971,9 @@ index 00000000..b34aa618
 +                    break
 +                addr = next_addr
 +
++            # If the walk stopped early, the unvisited suffix has unknown
++            # ownership. Preserve tracked ranges there until a successful query.
++            alive.update(base for base in self._decommitted if base >= addr)
 +            # Forget freed allocations so address reuse is judged afresh
 +            self._judged.intersection_update(alive)
 +            for k in list(self._decommitted.keys()):
@@ -54587,6 +54999,13 @@ index 00000000..b34aa618
 +                total_held_decommitted_bytes=sum(self._decommitted.values()),
 +            )
 +
++    def can_re_release(self) -> bool:
++        """Cheap eligibility test for scheduling only. release() rechecks live pressure."""
++        if os.name != "nt":
++            return False
++        with self._lock:
++            return self._ever_released and not self._decommitted and not self._eviction_latched
++
 +    def re_release_if_safe(
 +        self,
 +        device: int = 0,
@@ -54599,11 +55018,8 @@ index 00000000..b34aa618
 +        Requires hysteresis_mb extra headroom above both EXL3_VRAM_BACKING_MIN_NVML_FREE_MB
 +        and EXL3_VRAM_BACKING_MIN_LOCAL_MB to prevent restore/release oscillation near WDDM eviction.
 +        """
-+        if os.name != "nt":
++        if not self.can_re_release():
 +            return None
-+        with self._lock:
-+            if not self._ever_released or self._decommitted or self._eviction_latched:
-+                return None
 +        try:
 +            base_min = float(os.environ.get("EXL3_VRAM_BACKING_MIN_NVML_FREE_MB", "384"))
 +        except ValueError:
@@ -54619,31 +55035,55 @@ index 00000000..b34aa618
 +        if os.name != "nt" or _kernel32 is None:
 +            return 0, 0
 +        with self._lock:
-+            self._stop_pressure_guard_locked()
-+            self._baseline_nonlocal_bytes = None
-+            self._baseline_sg_pinned_bytes = 0
 +            if not self._decommitted:
++                self._stop_pressure_guard_locked()
++                self._retry_restore = False
 +                return 0, 0
 +            va = _kernel32.VirtualAlloc
 +            va.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
 +            va.restype = ctypes.c_void_p
-+
 +            vq = _kernel32.VirtualQuery
 +            vq.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MEMORY_BASIC_INFORMATION), ctypes.c_size_t]
 +            vq.restype = ctypes.c_size_t
 +
-+            restored_cnt = 0
-+            restored_bytes = 0
-+            mbi = _MEMORY_BASIC_INFORMATION()
++            restored_cnt = restored_bytes = 0
 +            for base, size in list(self._decommitted.items()):
-+                # Only recommit if the reservation is still owned with matching backing protection
-+                if vq(ctypes.c_void_p(base), ctypes.byref(mbi), ctypes.sizeof(mbi)):
-+                    if mbi.Type == _MEM_PRIVATE and mbi.AllocationProtect == _BACKING_PROTECT:
-+                        if va(ctypes.c_void_p(base), size, _MEM_COMMIT, _BACKING_PROTECT):
-+                            restored_cnt += 1
-+                            restored_bytes += size
-+                self._decommitted.pop(base, None)
-+                self._judged.discard(base)
++                missing = _backing_restore_plan(vq, base, size)
++                if missing is None:
++                    continue
++                for start, span in missing:
++                    if span != size:
++                        # The split walk queried other runs between finding
++                        # this gap and committing it. Check the gap again.
++                        mbi = _MEMORY_BASIC_INFORMATION()
++                        if (not vq(ctypes.c_void_p(start), ctypes.byref(mbi), ctypes.sizeof(mbi))
++                                or mbi.BaseAddress != start or mbi.AllocationBase != base
++                                or mbi.Type != _MEM_PRIVATE or mbi.AllocationProtect != _BACKING_PROTECT
++                                or mbi.State != _MEM_RESERVE or mbi.RegionSize < span):
++                            break
++                    if not va(ctypes.c_void_p(start), span, _MEM_COMMIT, _BACKING_PROTECT):
++                        break  # keep the record and re-query all runs before retry
++                    restored_cnt += 1
++                    restored_bytes += span
++                else:
++                    self._decommitted.pop(base, None)
++                    self._judged.discard(base)
++
++            if self._decommitted:
++                if not self._retry_restore:
++                    import logging
++                    logging.getLogger(__name__).warning(
++                        "WDDM backing restore incomplete (%s): %d regions, %.1f MiB pending",
++                        reason, len(self._decommitted), sum(self._decommitted.values()) / 1048576.0,
++                    )
++                self._retry_restore = True
++                if reason != "shutdown":
++                    self._start_pressure_guard_locked()
++            else:
++                self._retry_restore = False
++                self._stop_pressure_guard_locked()
++                self._baseline_nonlocal_bytes = None
++                self._baseline_sg_pinned_bytes = 0
 +            return restored_cnt, restored_bytes
 +
 +    def shutdown(self):
@@ -54676,10 +55116,10 @@ index 00000000..b34aa618
 +    return os.environ.get("EXL3_RELEASE_VRAM_COMMIT", "0").strip().lower() not in ("", "0", "false", "off", "no")
 diff --git a/exllamav3/util/wddm_vram_guard.py b/exllamav3/util/wddm_vram_guard.py
 new file mode 100644
-index 00000000..f3b7814c
+index 00000000..bc2ba8df
 --- /dev/null
 +++ b/exllamav3/util/wddm_vram_guard.py
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,639 @@
 +"""
 +Windows WDDM VRAM telemetry, reservation, SpillGuard circuit breaker, and bounded past-budget sizing.
 +
@@ -55224,6 +55664,38 @@ index 00000000..f3b7814c
 +    return 1 << (n - 1).bit_length()
 +
 +
++def pinned_page_capacity(pages: int, total: int, plane_bytes: tuple[int, ...]) -> int:
++    """Largest page count that stays in the same pinned allocation bucket for every plane."""
++    return min(total, *(pytorch_pinned_alloc_bytes(pages * n) // n for n in plane_bytes))
++
++
++def qsa_moe_pin_budget(limit: int, cache_refs, snap: WddmVramSnapshot) -> int:
++    """Keep the registered CPU expert arena from crowding out growing QSA planes."""
++    if not snap.ok_dxgi or snap.nonlocal_budget <= 0:
++        return limit
++    sizes = []
++    for ref in cache_refs:
++        cache = ref()
++        if cache is None:
++            continue
++        for layer in cache.layers.values():
++            estimate = getattr(layer, "pinned_capacity_bytes", None)
++            if estimate is not None:
++                sizes.append(estimate())
++    if not any(sizes):
++        return limit
++    # During growth one layer can have both old and new buffers live. Other
++    # registered allocations include draft weights, staging and driver buffers.
++    other = max(1 << 30, snap.nonlocal_usage)
++    available = snap.nonlocal_budget - other - sum(sizes) - max(sizes)
++    if 0 < limit <= available:
++        return limit
++    # A zero arena limit means unlimited. A positive sub-chunk limit selects
++    # staged transfers even when no complete chunk can be registered.
++    quantum = 512 << 20
++    return max(1, available // quantum * quantum)
++
++
 +class pinned_host_alloc_guard:
 +    """
 +    Context manager for intentional PyTorch pin_memory=True allocations on Windows WDDM:
@@ -55536,6 +56008,76 @@ index 00000000..a5d00acf
 +
 +    assert restored is not None
 +    assert torch.equal(restored["target"]["conv"], conv)
+diff --git a/tests/cache/test_qsa_pinned_budget.py b/tests/cache/test_qsa_pinned_budget.py
+new file mode 100644
+index 00000000..cac71e48
+--- /dev/null
++++ b/tests/cache/test_qsa_pinned_budget.py
+@@ -0,0 +1,64 @@
++"""Allocator bucket and WDDM headroom checks without GPU allocations."""
++from types import SimpleNamespace
++from unittest.mock import Mock
++import weakref
++
++import pytest
++
++from exllamav3.cache.qsa import CacheLayer_qsa_quant
++from exllamav3.util import wddm_vram_guard as guard
++
++pytestmark = pytest.mark.nogpu
++MIB = 1 << 20
++
++
++def layer(pages, k=8, v=6, sysmem=True):
++    obj = CacheLayer_qsa_quant.__new__(CacheLayer_qsa_quant)
++    obj.is_sysmem = sysmem
++    obj.qshape_k = (pages, 256, k * 16)
++    obj.qshape_v = (pages, 256, v * 16)
++    obj.qshape_sk = obj.qshape_sv = (pages, 256, 16)
++    obj.k_nvfp4 = obj.v_nvfp4 = False
++    return obj
++
++
++@pytest.mark.parametrize("pages,k,v,mib", [(1024,8,6,272), (2048,8,6,544), (2048,4,4,288)])
++def test_rounded_host_budget(pages, k, v, mib):
++    assert layer(pages,k,v).pinned_capacity_bytes() == mib * MIB
++    assert layer(pages,k,v,False).pinned_capacity_bytes() == 0
++
++
++@pytest.mark.parametrize("pages,k,v,expected", [(1024,8,6,11264),(2048,8,6,8192),(2048,4,4,11264)])
++def test_combined_budget_only_clamps_when_needed(pages, k, v, expected):
++    cache = Mock()
++    cache.layers = {n:layer(pages,k,v) for n in range(10)}
++    refs = [weakref.ref(cache)]
++    snap = guard.WddmVramSnapshot(ok_dxgi=True, nonlocal_budget=15502*MIB, nonlocal_usage=384*MIB)
++    cap = guard.qsa_moe_pin_budget(11264*MIB, refs, snap)
++    assert cap == expected*MIB
++    assert guard.qsa_moe_pin_budget(4096*MIB, refs, snap) == 4096*MIB
++    assert guard.qsa_moe_pin_budget(11264*MIB, refs, guard.WddmVramSnapshot()) == 11264*MIB
++    assert guard.qsa_moe_pin_budget(11264*MIB, [], snap) == 11264*MIB
++
++
++def test_low_budget_does_not_turn_into_unlimited_and_dead_refs_are_ignored():
++    cache = Mock()
++    cache.layers = {0:layer(2048)}
++    refs = [weakref.ref(cache)]
++    snap = guard.WddmVramSnapshot(ok_dxgi=True, nonlocal_budget=1024*MIB)
++    assert 0 < guard.qsa_moe_pin_budget(11264*MIB, refs, snap) < MIB
++    del cache
++    assert guard.qsa_moe_pin_budget(11264*MIB, refs, snap) == 11264*MIB
++
++
++@pytest.mark.parametrize('request_pages', [16,64,256,512,640,768,1024,1296,1360,1376,1536,1984,2048])
++def test_skip_reallocations_within_pinned_bucket(request_pages):
++    sizes = (131072,98304,8192,8192)
++    cap = guard.pinned_page_capacity(request_pages,2048,sizes)
++    assert request_pages <= cap <= 2048
++    for per in sizes:
++        assert guard.pytorch_pinned_alloc_bytes(cap*per)==guard.pytorch_pinned_alloc_bytes(request_pages*per)
++    if request_pages > 1365:
++        assert cap==2048
++    if cap < 2048:
++        assert any(guard.pytorch_pinned_alloc_bytes((cap+1)*p)>guard.pytorch_pinned_alloc_bytes(request_pages*p) for p in sizes)
 diff --git a/tests/cache/test_qsa_sysmem.py b/tests/cache/test_qsa_sysmem.py
 new file mode 100644
 index 00000000..ef152d3a
@@ -55740,6 +56282,79 @@ index 00000000..ef152d3a
 +    # Invalidation clears cached multi-batch table cleanly
 +    layer.invalidate_all_hot_pages()
 +    assert layer._kv_bt_multi_state is None
+diff --git a/tests/cache/test_recurrent_pressure.py b/tests/cache/test_recurrent_pressure.py
+new file mode 100644
+index 00000000..4c874190
+--- /dev/null
++++ b/tests/cache/test_recurrent_pressure.py
+@@ -0,0 +1,67 @@
++"""Checkpoint pressure regressions for long running agent turns."""
++from types import SimpleNamespace
++
++import pytest
++
++from exllamav3.cache.recurrent import RecurrentCache
++from exllamav3.util import ram_guard
++
++pytestmark = pytest.mark.nogpu
++MIB = 1 << 20
++
++
++class FakeState:
++    checkpoint_size = 42 * MIB
++
++    def __init__(self, position):
++        self.position = position
++
++    def stash(self):
++        return {"position": self.position, "checkpoint_size": self.checkpoint_size}
++
++
++def set_pressure(monkeypatch, available):
++    guard = ram_guard.get_host_ram_guard()
++    monkeypatch.setattr(guard, "query", lambda **kw: SimpleNamespace(
++        enabled=True, headroom_bytes=2560 * MIB, avail_phys=available * MIB
++    ))
++    return guard
++
++
++@pytest.mark.parametrize("available,keep", [(1800,2),(900,1)])
++def test_unpinned_checkpoints_respect_pressure_and_cover_tail_edit(monkeypatch, available, keep):
++    set_pressure(monkeypatch, available)
++    cache = RecurrentCache(SimpleNamespace(loaded_tp=False), 1024 * MIB)
++    try:
++        for pos in range(4096, 499936, 16384):
++            cache.put(pos, FakeState(pos))
++        cache.put(499968, FakeState(499968))
++        assert len(cache) == keep
++        assert cache.current_size == keep * FakeState.checkpoint_size
++        assert cache.metrics["stash_evictions_ram_guard"] > 0
++        if keep == 2:
++            # The final page straddles a change to the prompt's last 64 tokens.
++            assert 0 <= 499936 - max(pos for pos in cache if pos <= 499936) < 16384
++    finally:
++        cache.close()
++
++
++def test_pressure_does_not_displace_an_active_anchor(monkeypatch):
++    set_pressure(monkeypatch, 1800)
++    cache = RecurrentCache(SimpleNamespace(loaded_tp=False), 1024 * MIB)
++    try:
++        cache.put(4096, FakeState(4096))
++        cache.pin(4096)
++        for pos in [8192,12288,16384]:
++            cache.put(pos, FakeState(pos))
++        assert list(cache) == [4096,16384]
++        assert cache.metrics["stash_evictions_pinned"] == 0
++    finally:
++        cache.close()
++
++
++def test_two_checkpoint_floor_cannot_override_a_smaller_user_limit(monkeypatch):
++    guard = set_pressure(monkeypatch, 1800)
++    assert guard.recurrent_effective_budget(0, 0, 42*MIB) == 0
++    assert guard.recurrent_effective_budget(0, 60*MIB, 42*MIB) == 60*MIB
++    assert guard.recurrent_effective_budget(0, 1024*MIB, 200*MIB) == 200*MIB
 diff --git a/tests/e2e/test_lora.py b/tests/e2e/test_lora.py
 new file mode 100644
 index 00000000..e5b80f54
@@ -55856,12 +56471,90 @@ index 00000000..e5b80f54
 +
 +    assert_logits_agree(ref, got, floor, f"{model_id} with LoRA")
 +    assert_logits_agree(base, restored, floor, f"{model_id} after LoRA unload")
+diff --git a/tests/generator/test_async_cancel_failure.py b/tests/generator/test_async_cancel_failure.py
+new file mode 100644
+index 00000000..9a65b8bc
+--- /dev/null
++++ b/tests/generator/test_async_cancel_failure.py
+@@ -0,0 +1,72 @@
++"""Never strand the last job when a cancel fails in the generator worker."""
++import asyncio
++import threading
++from unittest.mock import Mock
++
++import pytest
++
++from exllamav3.generator import async_generator as ag
++
++pytestmark = pytest.mark.nogpu
++
++
++@pytest.mark.parametrize("mode, busy", [("off", False), ("1", False), ("1", True), ("all", True)])
++def test_failed_cancel_latches_and_unblocks_quiescence(monkeypatch, mode, busy):
++    entered, resume = threading.Event(), threading.Event()
++
++    class Inner:
++        def __init__(self):
++            self.active_jobs = []
++            self.disk_page_cache = Mock()
++
++        def enqueue(self, job):
++            self.active_jobs.append(job)
++
++        def num_remaining_jobs(self):
++            return len(self.active_jobs)
++
++        def has_idle_work(self):
++            return False
++
++        def iterate(self):
++            if busy:
++                entered.set()
++                assert resume.wait(3)
++            return []
++
++        def cancel(self, job):
++            raise RuntimeError("cancel cleanup failed")
++
++        def close(self):
++            self.active_jobs.clear()
++
++    inner = Inner()
++    monkeypatch.setenv("EXL3_ASYNC_THREAD", mode)
++    monkeypatch.setattr(ag, "Generator", lambda: inner)
++    monkeypatch.setattr(ag, "Job", object)
++    monkeypatch.setattr(ag.torch.cuda, "is_available", lambda: False)
++
++    async def run():
++        gen = ag.AsyncGenerator()
++        try:
++            job = ag.AsyncJob(gen)
++            if busy:
++                assert await asyncio.to_thread(entered.wait, 2)
++                await job.cancel()
++                resume.set()
++            else:
++                with pytest.raises(RuntimeError, match="cancel cleanup failed"):
++                    await job.cancel()
++            with pytest.raises(RuntimeError, match="cancel cleanup failed"):
++                await asyncio.wait_for(gen.wait_until_idle(), 2)
++            assert gen.error and not gen.jobs and not gen._has_pending()
++            inner.disk_page_cache.abort.assert_called_once()
++            next_job = ag.AsyncJob(gen)
++            with pytest.raises(RuntimeError, match="cancel cleanup failed"):
++                await anext(next_job.__aiter__())
++        finally:
++            resume.set()
++            await gen.close()
++        assert inner.num_remaining_jobs() == 0
++
++    asyncio.run(run())
 diff --git a/tests/generator/test_async_cancel_latency.py b/tests/generator/test_async_cancel_latency.py
 new file mode 100644
-index 00000000..a1b370ec
+index 00000000..795cbacd
 --- /dev/null
 +++ b/tests/generator/test_async_cancel_latency.py
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,79 @@
 +"""
 +A closed connection reaches AsyncJob.cancel() only after several passes of the event loop: the socket event, the
 +server's disconnect handling, the consumer's own check. AsyncGenerator runs one generator step between passes, and a
@@ -55890,6 +56583,9 @@ index 00000000..a1b370ec
 +        self.stage = stage
 +        self.jobs = []
 +        self.steps = 0
++
++    def num_remaining_jobs(self):
++        return len(self.jobs)
 +
 +    def has_idle_work(self):
 +        return False
@@ -58008,6 +58704,95 @@ index d2a89250..47a73b39 100644
  @torch.inference_mode()
  def test_moe_split_map_rejections(device):
      sel = torch.zeros(8, dtype = torch.long, device = device)
+diff --git a/tests/loader/test_autosplit_cleanup.py b/tests/loader/test_autosplit_cleanup.py
+new file mode 100644
+index 00000000..756ff8d9
+--- /dev/null
++++ b/tests/loader/test_autosplit_cleanup.py
+@@ -0,0 +1,83 @@
++"""A failed or closed split load must not leave CUDA capped for other models."""
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++from exllamav3.model import model_ls
++
++pytestmark = pytest.mark.nogpu
++
++
++class FakeModel:
++    def __iter__(self):
++        return iter(())
++
++    caps = {}
++
++    def default_load_shape_dtype(self, n):
++        return (1, n, 2), torch.float16
++
++    def default_load_params(self, n):
++        return {}
++
++
++class FakeBlock:
++    caps = {"x_cpu": True}
++    modules = []
++    key = "test"
++
++    def __init__(self, fail):
++        self.fail = fail
++
++    def __iter__(self):
++        return iter(())
++
++    def can_defer_load(self):
++        return False
++
++    def load(self, device, **kwargs):
++        if self.fail == "oom":
++            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
++        if self.fail == "other":
++            raise ValueError("bad weights")
++
++    def unload(self):
++        pass
++
++
++@pytest.mark.parametrize("failure", ["oom", "other", "cancel", "success"])
++def test_autosplit_always_clears_memory_fraction(failure, monkeypatch):
++    # Only create CPU dummy tensors. CUDA device handles and budget APIs are mocked.
++    device = torch.device
++    monkeypatch.setattr(model_ls.torch, "device", lambda x: device("cuda", x) if isinstance(x, int) else device(x))
++    monkeypatch.setattr(model_ls, "set_memory_fraction_reserve", Mock(return_value=32 << 30))
++    reset = Mock()
++    monkeypatch.setattr(model_ls, "unset_memory_fraction", reset)
++    monkeypatch.setattr(model_ls, "free_mem", lambda: None)
++    monkeypatch.setattr(model_ls.torch.cuda, "memory_allocated", lambda d: 0)
++    monkeypatch.setattr(model_ls.torch.cuda, "memory_reserved", lambda d: 0)
++    monkeypatch.setenv("EXL3_AUTOSPLIT_TRIM", "0")
++    rs = Mock()
++    model = FakeModel()
++    model.default_load_params = lambda n: {"recurrent_states": [rs]}
++    config = SimpleNamespace(infer_params=SimpleNamespace(vision_pinned=False), stc=Mock())
++    stream = model_ls.Model_LSMixin._load_autosplit(
++        model, False, [64 << 20], None, [0], 4, 1, 1, None, True, config,
++        [FakeBlock(failure), FakeBlock(None)], False, 1, {}, True,
++    )
++    assert next(stream) == (0, 2)
++    if failure == "oom":
++        with pytest.raises(RuntimeError, match="Insufficient VRAM"):
++            list(stream)
++    elif failure == "other":
++        with pytest.raises(ValueError, match="bad weights"):
++            list(stream)
++    elif failure == "cancel":
++        assert next(stream) == (1, 2)
++        stream.close()
++    else:
++        list(stream)
++    reset.assert_called_once_with([0])
++    rs.free.assert_called_once_with()
 diff --git a/tests/loader/test_stloader_win_nobuf.py b/tests/loader/test_stloader_win_nobuf.py
 new file mode 100644
 index 00000000..51840c9c
@@ -61019,10 +61804,10 @@ index 00000000..a3602809
 +        mlp.unload()
 diff --git a/tests/modules/moe/test_mixed_k_kfc.py b/tests/modules/moe/test_mixed_k_kfc.py
 new file mode 100644
-index 00000000..10c7d57e
+index 00000000..60cec513
 --- /dev/null
 +++ b/tests/modules/moe/test_mixed_k_kfc.py
-@@ -0,0 +1,1016 @@
+@@ -0,0 +1,1146 @@
 +"""
 +Comprehensive Phase-1 regression suite for EXL3-KFC (per-expert mixed bitrates with mul1 half-rates):
 +1. GPU Decode (exl3_moe_coop_launch_mixed): all 6 KFC rates {2.0, 2.5, 3.0, 3.5, 4.0, 5.0},
@@ -61960,6 +62745,94 @@ index 00000000..10c7d57e
 +    restored1 = mlp.forward(x1, {})
 +    assert torch.equal(restored1, base1)
 +
++    # The first routed expert and the shared expert both still match. That
++    # must not authorize folding when the very last expert disagrees.
++    for factor in (0.0, -1.0, 1.5):
++        corrupt = A_experts.clone()
++        corrupt[-1] *= factor
++        save_file({
++            "base_model.model.model.layers.0.mlp.experts.lora_A.weight": corrupt.view(E * r, I),
++            "base_model.model.model.layers.0.mlp.experts.lora_B.weight": B_3d,
++            "base_model.model.model.layers.0.mlp.shared_expert.down_proj.lora_A.weight": sA,
++            "base_model.model.model.layers.0.mlp.shared_expert.down_proj.lora_B.weight": B0,
++        }, str(lora_dir / "adapter_model.safetensors"))
++        with pytest.raises(ValueError, match="inconsistent routed expert"):
++            LoRA.from_directory(dummy, str(lora_dir))
++        assert not mlp.total_out_proj_lora and not mlp.routed_out_proj_lora
++        assert not mlp.shared_experts.downs[0].lora_a_tensors
++        assert torch.equal(mlp.forward(x1, {}), base1)
++
++
++@torch.inference_mode()
++@pytest.mark.parametrize("mapped", [False, True])
++def test_projected_lora_checks_permuted_cpu_experts(tmp_path, device, monkeypatch, mapped):
++    """Verify a good adapter then corrupt only a nonresident expert, with and without pinned DMA."""
++    from types import SimpleNamespace
++    from exllamav3.model.lora import LoRA
++
++    E, H, I = 16, 512, 256
++    _write_synthetic_kfc_checkpoint(str(tmp_path), E=E, H=H, I=I)
++    cfg = _MiniConfig(str(tmp_path), InferParams())
++    mlp = _make_disk_mlp(cfg)
++    basis = torch.nn.functional.normalize(torch.arange(1, H+1, dtype=torch.float), dim=0)[:, None]
++    try:
++        mlp.load(device)
++        eye = torch.eye(I, device=device, dtype=torch.half)
++        a = torch.cat([-(lin.forward(eye, {"use_lora": False}).float().cpu() @ basis).T
++                       for lin in mlp.downs], dim=0)
++    finally:
++        mlp.unload()
++        cfg.close()
++
++    path = tmp_path / "adapter"
++    path.mkdir()
++    (path / "adapter_config.json").write_text(json.dumps({
++        "r": 1, "lora_alpha": 1, "target_parameters": ["model.layers.0.mlp.experts.down_proj"]
++    }))
++    key = "base_model.model.model.layers.0.mlp.experts"
++    def write_adapter():
++        save_file({key + ".lora_A.weight": a,
++                   key + ".lora_B.weight": basis.repeat(1, E)}, str(path / "adapter_model.safetensors"))
++    write_adapter()
++    stats = tmp_path / "freq.json"
++    stats.write_text(json.dumps({"layers": {"model.layers.0.mlp": list(range(E))}}))
++    monkeypatch.setenv("EXL3_MOE_CPU_SPLIT_STATS", str(stats))
++    monkeypatch.setenv("EXL3_MOE_CPU_PROMOTE", "2")
++    monkeypatch.setenv("EXL3_MOE_DECODE_BOOST_SLOTS", "0")
++    ip = InferParams()
++    ip.moe_cpu_split = 8
++    ip.moe_cpu_threads = 4
++    ip.moe_cpu_pinned_arena = mapped
++    cfg = _MiniConfig(str(tmp_path), ip)
++    mlp = _make_disk_mlp(cfg)
++    model = SimpleNamespace(modules_dict={mlp.key: mlp})
++    try:
++        mlp.load(device)
++        mlp.cpu_host.ensure_started()
++        assert mlp._split_perm and mlp._split_perm[-1] == 0
++        if mapped:
++            assert mlp.cpu_host.promote_ready(mlp.cpu_layer_idx, E-1-mlp._split_wfirst)
++        adapter = LoRA.from_directory(model, str(path))
++        assert adapter in mlp.routed_out_proj_lora
++        adapter.unload()
++        a[0].neg_()
++        write_adapter()
++        with pytest.raises(ValueError, match="inconsistent routed expert"):
++            LoRA.from_directory(model, str(path))
++        assert not mlp.routed_out_proj_lora
++    finally:
++        mlp.unload()
++        cfg.close()
++
++
++@pytest.mark.parametrize("dtype", [torch.half, torch.float])
++def test_projected_loras_are_additive(dtype):
++    y = torch.tensor([[1.0, 2.0]], dtype=dtype)
++    a = torch.ones((2, 1), dtype=torch.half)
++    b = torch.ones((1, 2), dtype=torch.half)
++    result = BlockSparseMLP._apply_out_proj_lora(y, {"first": (a, b), "second": (a, b)})
++    torch.testing.assert_close(result, torch.tensor([[7.0, 8.0]], dtype=dtype))
++
 +
 +@torch.inference_mode()
 +def test_bc_gated_mlp_fp16_parity_and_non_default_stream_graph_capture(device):
@@ -62039,11 +62912,53 @@ index 00000000..10c7d57e
 +    for val in ("1", "true", "yes", "2"):
 +        monkeypatch.setenv(key, val)
 +        assert _env_flag(key), f"Expected True for {val!r}"
++
++
++def test_resolve_mixed_dyn_max_k_auto_and_overrides(monkeypatch):
++    """Verify EXL3_MOE_MIXED_DYN_MAX_K='auto' picks 4.0 for <=4.0-heavy layers (3.50bpw KFC)
++    and 5.0 for >4.0-heavy layers (4.50bpw KFC), while explicit numeric values override."""
++    from exllamav3.modules.block_sparse_mlp_cpu import _resolve_mixed_dyn_max_k
++
++    key = "EXL3_MOE_MIXED_DYN_MAX_K"
++    monkeypatch.delenv(key, raising = False)
++
++    # 3.50bpw-like layer: 8/10 experts <= 4.0 -> 4.0
++    g_low = [3.5] * 8 + [4.0, 4.0]
++    u_low = [3.5] * 8 + [4.0, 4.0]
++    d_low = [4.0] * 8 + [5.0, 5.0]
++    assert _resolve_mixed_dyn_max_k(g_low, u_low, d_low, 10) == 4.0
++
++    # Exact 60% boundary (6/10 <= 4.0) -> 4.0; below 60% (5/10 <= 4.0) -> 5.0
++    u_60 = [4.0] * 6 + [5.0] * 4
++    d_60 = [4.0] * 6 + [5.0] * 4
++    assert _resolve_mixed_dyn_max_k(u_60, u_60, d_60, 10) == 4.0
++
++    u_50 = [4.0] * 5 + [5.0] * 5
++    d_50 = [4.0] * 5 + [5.0] * 5
++    assert _resolve_mixed_dyn_max_k(u_50, u_50, d_50, 10) == 5.0
++
++    # 4.50bpw-like layer: mostly 5.0 / 6.0 (even with 6.0 present, auto caps at 5.0)
++    u_hi = [4.0] * 2 + [5.0] * 5 + [6.0] * 3
++    d_hi = [4.0] * 2 + [5.0] * 5 + [6.0] * 3
++    assert _resolve_mixed_dyn_max_k(u_hi, u_hi, d_hi, 10) == 5.0
++    assert _resolve_mixed_dyn_max_k(None, u_hi, d_hi, 10) == 5.0
++
++    # Explicit 'auto' and invalid/non-positive strings fall back to auto logic
++    for val in ("auto", "AUTO", " ", "not_a_number", "0", "-1"):
++        monkeypatch.setenv(key, val)
++        assert _resolve_mixed_dyn_max_k(g_low, u_low, d_low, 10) == 4.0
++        assert _resolve_mixed_dyn_max_k(u_hi, u_hi, d_hi, 10) == 5.0
++
++    # Explicit positive numeric values override auto
++    monkeypatch.setenv(key, "4.0")
++    assert _resolve_mixed_dyn_max_k(u_hi, u_hi, d_hi, 10) == 4.0
++    monkeypatch.setenv(key, "6.0")
++    assert _resolve_mixed_dyn_max_k(g_low, u_low, d_low, 10) == 6.0
 diff --git a/tests/modules/moe/test_shared_expert_schedule.py b/tests/modules/moe/test_shared_expert_schedule.py
-index 981eded2..1be7bcb8 100644
+index 981eded2..3672246b 100644
 --- a/tests/modules/moe/test_shared_expert_schedule.py
 +++ b/tests/modules/moe/test_shared_expert_schedule.py
-@@ -11,6 +11,7 @@ import pytest
+@@ -11,10 +11,19 @@ import pytest
  import torch
  
  from exllamav3.modules.block_sparse_mlp import BlockSparseMLP, MAX_BSZN
@@ -62051,16 +62966,35 @@ index 981eded2..1be7bcb8 100644
  
  pytestmark = pytest.mark.nogpu
  
-@@ -46,6 +47,7 @@ def test_shared_schedule(rows, pending, tp, offload):
  
-     layer = SimpleNamespace(
++class _StubLayer(SimpleNamespace):
++    # Exercise the real scheduling body behind forward's exception cleanup.
++    _forward_impl = BlockSparseMLP._forward_impl
++
++    def cpu_split_discard(self, pending):
++        pass
++
++
+ @pytest.mark.parametrize("rows, pending", [(1, True), (1, False), (MAX_BSZN + 1, True)])
+ @pytest.mark.parametrize("tp", [False, True])
+ @pytest.mark.parametrize("offload", [False, True])
+@@ -44,8 +53,9 @@ def test_shared_schedule(rows, pending, tp, offload):
+     def collect(*args):
+         events.append("tp")
+ 
+-    layer = SimpleNamespace(
++    layer = _StubLayer(
          alt_residual_channel = False, hidden_size = 4, expert_size = 4, _bszn_max = lambda: 32, bc = None, bc_routable = False,
 +        _lora_epoch = lora_epoch.value, _experts_lora = False, _sh_fused_lora = False, _router_lora_cfg = None,
          router_pre_norm = None, routed_pre_norm = None, latent_in = None, latent_out = None,
          routing_gate = object(), routing_cfg = None,
          routing_fn = lambda *args: (torch.zeros(rows, 1, dtype = torch.long), torch.ones(rows, 1)),
-@@ -85,6 +87,7 @@ def test_fused_shared_expert_is_not_run_twice():
-     layer = SimpleNamespace(
+@@ -82,9 +92,10 @@ def test_fused_shared_expert_is_not_run_twice():
+     def unexpected(*args):
+         pytest.fail("shared expert was already evaluated by the fused path")
+ 
+-    layer = SimpleNamespace(
++    layer = _StubLayer(
          alt_residual_channel = False, hidden_size = 4, expert_size = 4, _bszn_max = lambda: 32,
          bc = SimpleNamespace(run_bszN = fused), bc_sh_exp = True, bc_routable = False,
 +        _lora_epoch = lora_epoch.value, _experts_lora = False, _sh_fused_lora = False, _router_lora_cfg = None,
@@ -62069,10 +63003,10 @@ index 981eded2..1be7bcb8 100644
          support_quant_paths = True, router_pre_norm = None, routed_pre_norm = None,
 diff --git a/tests/modules/moe/test_snapshot_decay.py b/tests/modules/moe/test_snapshot_decay.py
 new file mode 100644
-index 00000000..1f92aecf
+index 00000000..a4f5ebfc
 --- /dev/null
 +++ b/tests/modules/moe/test_snapshot_decay.py
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,40 @@
 +"""One delayed histogram snapshot must use the decay applied to its predecessor."""
 +from types import SimpleNamespace
 +
@@ -62092,6 +63026,8 @@ index 00000000..1f92aecf
 +    # One frequently used resident, one cold expert and one other resident.
 +    # No free slots or devices: only the real decision and hit-rate code runs.
 +    monkeypatch.delenv("EXL3_MOE_CPU_SWAP_DEBUG", raising=False)
++    # This fixture supplies NumPy snapshots and Python events, not raw C++ buffers.
++    monkeypatch.setenv("EXL3_MOE_PROMO_FAST", "0")
 +    host = SimpleNamespace(stream_min_rows=96)
 +    module = SimpleNamespace(cpu_host=host, _split_free_gpu=[], _split_free_cpu=[])
 +    state = SimpleNamespace(
@@ -62105,10 +63041,12 @@ index 00000000..1f92aecf
 +        state.snap_np = state.prev * coefficient + step
 +        expected_hit = .85 * state.ema_hit + .15 * (0.5 if count else 0.)
 +        before = state.last_decay
++        prev_ptr = state.prev.ctypes.data
 +        _split_promote_decide(state, 4)
 +        assert state.ema_hit == pytest.approx(expected_hit)
 +        assert state.snapshot_decay == before
 +        np.testing.assert_array_equal(state.prev, state.snap_np)
++        assert state.prev.ctypes.data == prev_ptr
 diff --git a/tests/modules/test_adaptive_promote.py b/tests/modules/test_adaptive_promote.py
 new file mode 100644
 index 00000000..e46e0605
@@ -68058,6 +68996,157 @@ index 00000000..67f69e2a
 +
 +    job._burst_streak = 0
 +    assert gen._try_burst_skip_drafter(15) is None
+diff --git a/tests/util/test_kfc_lifecycle.py b/tests/util/test_kfc_lifecycle.py
+new file mode 100644
+index 00000000..6bb95755
+--- /dev/null
++++ b/tests/util/test_kfc_lifecycle.py
+@@ -0,0 +1,145 @@
++"""Mixed-K lifecycle regressions; no real allocation gets decommitted here."""
++from types import SimpleNamespace
++from unittest.mock import Mock
++import ctypes
++import os
++import pytest
++import numpy as np
++import torch
++from exllamav3.generator.generator import Generator
++from exllamav3.model.model import Model
++from exllamav3.modules import BlockSparseMLP
++from exllamav3.modules import block_sparse_mlp_cpu as cpu
++from exllamav3.util import vram_backing as vb
++
++pytestmark = pytest.mark.nogpu
++
++
++def test_mixed_lend_only_yields_boost(monkeypatch):
++    mixed = object.__new__(BlockSparseMLP)
++    mixed.cpu_split_first, mixed._split_map, mixed._split_mixed_k = 76, object(), True
++    mixed.device = torch.device("cuda:0")
++    mixed.lend_gpu_slots = Mock(side_effect=AssertionError("mixed base is not lendable"))
++    class TestModel(Model):
++        def __iter__(self):
++            yield mixed
++    model = object.__new__(TestModel)
++    model.yield_decode_boost_slots = Mock(return_value=(12, 128 << 20))
++    model.config = SimpleNamespace(stc=Mock())
++    monkeypatch.setattr(torch.cuda, "synchronize", Mock(side_effect=AssertionError("unexpected sync")))
++    assert not model.supports_base_vram_loan()
++    assert model.lend_vram(2560 << 20) == 128 << 20
++    model.config.stc.close.assert_not_called()
++    mixed.lend_gpu_slots.assert_not_called()
++    mixed._split_mixed_k = False
++    assert model.supports_base_vram_loan()
++
++
++@pytest.mark.parametrize("has_ready", [False, True])
++def test_idle_budget_filters_unavailable_candidates(monkeypatch, has_ready):
++    # Two unavailable top-scoring layers; a third can only use its second-hottest expert.
++    layers = []
++    for i in range(3):
++        host = SimpleNamespace(promote_ready=lambda layer, slot: has_ready and layer == 2 and slot == 1)
++        layers.append(SimpleNamespace(
++            cpu_host=host, cpu_layer_idx=i, cpu_split_first=2, num_experts=4,
++            _split_mixed_shadow=True, _split_wfirst=0, _split_mp=[0, 1, 2, 3],
++            _split_pending=[], _split_free_gpu=[1] if i == 2 else [],
++        ))
++    ps = SimpleNamespace(
++        modules=layers, staged_ops=[], snap_fast_have=False, snap_ev={},
++        prev=np.array([[0, 0, 100-i, 10-i] for i in range(3)], dtype=np.float32),
++        mp=np.tile(np.arange(4), (3, 1)), busy=np.zeros((3, 4), dtype=bool),
++    )
++    ps.mp[2,1] = 4
++    layers[2]._split_mp[1] = 4
++    ip = SimpleNamespace(moe_cpu_promote_state=ps)
++    launched = []
++    monkeypatch.setattr(cpu, "_launch_batch_ops", lambda ops: launched.extend(ops))
++    monkeypatch.setattr(cpu, "_split_promote_land", lambda *_: None)
++    monkeypatch.setenv("EXL3_MOE_IDLE_REBALANCE", "1")
++    completed, more = cpu.idle_rebalance_promote(ip, max_ops=1)
++    assert not more
++    assert completed == int(has_ready)
++    assert not any(m._split_pending for m in layers)
++    if has_ready:
++        assert [(op[1].cpu_layer_idx, op[2], op[4]) for op in launched] == [(2, 3, 1)]
++
++
++@pytest.mark.skipif(os.name != "nt", reason="Windows memory APIs")
++@pytest.mark.parametrize("fault", ["query", "alloc", "short", "reused", "committed"])
++def test_restore_retries_only_live_failed_reservations(monkeypatch, fault):
++    r = vb.WddmVramCommitReleaser()
++    base, length = 0x100000, 1 << 20
++    r._decommitted = {base: length}
++    r._judged.add(base)
++    guard = Mock()
++    monkeypatch.setattr(r, "_start_pressure_guard_locked", guard)
++    def query(ptr, info, size):
++        if fault == "query":
++            return 0
++        m = info._obj
++        m.Type = vb._MEM_PRIVATE
++        m.AllocationProtect = vb._BACKING_PROTECT
++        m.AllocationBase = ptr.value + (4096 if fault == "reused" else 0)
++        m.BaseAddress = ptr.value
++        m.RegionSize = length - 4096 if fault == "short" else length
++        m.State = vb._MEM_COMMIT if fault == "committed" else 0x2000
++        return size
++    va = Mock(return_value=None if fault == "alloc" else base)
++    fake = SimpleNamespace(VirtualAlloc=va, VirtualQuery=Mock(side_effect=query))
++    monkeypatch.setattr(vb, "_kernel32", fake)
++    assert r.restore() == (0, 0)
++    if fault in ("committed", "reused"):
++        assert not r._decommitted and not r._retry_restore
++        va.assert_not_called()
++        return
++    assert r.held_decommitted_bytes == length and r._retry_restore
++    guard.assert_called_once()
++    assert r.release().reason == "restore_pending"
++    fault = None
++    va.return_value = base
++    assert r.restore() == (1, length)
++    assert not r.held_decommitted_bytes and not r._retry_restore
++
++
++@pytest.mark.parametrize("valid_page", [None, 0, 16383, 16384, 16640])
++def test_query_working_set_checks_each_page_and_tail(monkeypatch, valid_page):
++    base = 1 << 33
++    seen = []
++    def query(handle, ptr, size):
++        count = size // ctypes.sizeof(vb._PSAPI_WORKING_SET_EX_INFORMATION)
++        buf = ptr._obj
++        offset = sum(seen)
++        assert buf[0].VirtualAddress == base + offset * 4096
++        assert buf[count - 1].VirtualAddress == base + (offset + count - 1) * 4096
++        if valid_page is not None and offset <= valid_page < offset + count:
++            buf[valid_page - offset].VirtualAttributes = 1
++        seen.append(count)
++        return 1
++    monkeypatch.setattr(vb, "_kernel32", SimpleNamespace(GetCurrentProcess=Mock(return_value=1)))
++    monkeypatch.setattr(vb, "_psapi", SimpleNamespace(QueryWorkingSetEx=Mock(side_effect=query)))
++    assert vb._region_all_pages_non_resident(base, 16640*4096+1) == (valid_page is None)
++    if valid_page is None:
++        assert seen == [16384, 257]
++
++
++def test_deferred_release_waits_for_idle_and_coalesces(monkeypatch):
++    gen = object.__new__(Generator)
++    gen.model = SimpleNamespace(output_device=torch.device("cuda:0"))
++    gen.disk_page_cache = None
++    gen._defer_vram_release = True
++    gen._pending_vram_release = None
++    gen._try_vram_release = Mock()
++    gen.num_remaining_jobs = Mock(return_value=1)
++    monkeypatch.setattr(vb, "get_global_releaser", lambda: SimpleNamespace(can_re_release=lambda: True))
++    monkeypatch.setattr(vb, "vram_commit_release_enabled", lambda: True)
++    gen._schedule_vram_release()
++    gen._schedule_vram_release()
++    gen.idle_work()
++    gen._try_vram_release.assert_not_called()
++    assert gen.has_idle_work()
++    gen.num_remaining_jobs.return_value = 0
++    gen.idle_work()
++    assert not gen.has_idle_work()
++    gen._try_vram_release.assert_called_once_with(0)
 diff --git a/tests/util/test_parametric_sam.py b/tests/util/test_parametric_sam.py
 new file mode 100644
 index 00000000..12f30e83
@@ -68393,6 +69482,201 @@ index 00000000..24704e61
 +    ids[1030] = IM_START  # within last 64 tokens -> falls back to pos=0 -> msg_page_b=0 -> None
 +    job, seq = _make_job(ids)
 +    assert job._get_msg_boundary_page(seq) is None
+diff --git a/tests/util/test_vram_backing_restore.py b/tests/util/test_vram_backing_restore.py
+new file mode 100644
+index 00000000..5ed03635
+--- /dev/null
++++ b/tests/util/test_vram_backing_restore.py
+@@ -0,0 +1,189 @@
++"""Regression tests for WDDM address reuse and partial driver recommits. Fake memory only."""
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++
++from exllamav3.util import vram_backing as vb
++from exllamav3.util import wddm_vram_guard as guard
++
++
++pytestmark = pytest.mark.nogpu
++MIB = 1 << 20
++BASE = 64 * MIB
++SIZE = 32 * MIB
++
++
++@pytest.fixture
++def memory(monkeypatch):
++    # A record from a previously decommitted driver allocation. The kernel
++    # exposes state runs starting at the corresponding byte offsets.
++    runs = {}
++    writes = []
++
++    def query(ptr, info, size):
++        address = ptr.value or 0
++        row = runs.get(address - BASE)
++        if row is None:
++            return 0
++        nbytes, state, owner = row
++        mbi = info._obj
++        mbi.BaseAddress = address
++        mbi.RegionSize = nbytes
++        mbi.Type = vb._MEM_PRIVATE
++        mbi.State = state
++        mbi.AllocationBase = owner
++        mbi.AllocationProtect = vb._BACKING_PROTECT
++        mbi.Protect = vb._BACKING_PROTECT if state == vb._MEM_COMMIT else 0
++        return size
++
++    def commit(ptr, size, flags, protection):
++        off = ptr.value - BASE
++        assert flags == vb._MEM_COMMIT and protection == vb._BACKING_PROTECT
++        assert runs[off] == (size, vb._MEM_RESERVE, BASE)
++        writes.append((off, size))
++        runs[off] = (size, vb._MEM_COMMIT, BASE)
++        return ptr.value
++
++    kernel = SimpleNamespace(
++        VirtualQuery=Mock(side_effect=query),
++        VirtualAlloc=Mock(side_effect=commit),
++        VirtualFree=Mock(side_effect=AssertionError("unexpected decommit")),
++    )
++    monkeypatch.setattr(vb, "os", SimpleNamespace(name="nt", environ={}))
++    monkeypatch.setattr(vb, "_kernel32", kernel)
++    monkeypatch.setattr(vb, "_psapi", object())
++    monkeypatch.setattr(vb, "query_process_wddm_evicted_bytes", lambda: (True, 0))
++    monkeypatch.setattr(guard, "query_wddm_vram", lambda dev: SimpleNamespace(ok_dxgi=False, ok_nvml=False))
++    monkeypatch.setattr(guard, "get_spill_guard", lambda dev: None)
++    r = vb.WddmVramCommitReleaser()
++    r._ensure_power_callback = Mock()
++    r._start_pressure_guard_locked = Mock()
++    r._ever_released = True
++    r._decommitted = {BASE: SIZE}
++    r._judged.add(BASE)
++    return r, kernel, runs, writes
++
++
++@pytest.mark.parametrize("prefix_mb, next_state", [(24, vb._MEM_COMMIT), (18, vb._MEM_COMMIT), (8, vb._MEM_FREE)])
++def test_smaller_committed_replacement_is_retired_without_touching_its_neighbor(memory, prefix_mb, next_state):
++    r, kernel, runs, _ = memory
++    prefix = prefix_mb * MIB
++    runs[0] = (prefix, vb._MEM_COMMIT, BASE)
++    runs[prefix] = (SIZE, next_state, BASE + prefix if next_state != vb._MEM_FREE else BASE)
++    assert r.restore() == (0, 0)
++    kernel.VirtualAlloc.assert_not_called()
++    r._start_pressure_guard_locked.assert_not_called()
++    assert not r.held_decommitted_bytes and BASE not in r._judged and r.can_re_release()
++
++
++@pytest.mark.parametrize("fail_second", [False, True])
++def test_recommit_only_gaps_and_requery_after_partial_failure(memory, fail_second):
++    r, kernel, runs, writes = memory
++    runs[0] = (MIB, vb._MEM_COMMIT, BASE)
++    runs[MIB] = (4 * MIB, vb._MEM_RESERVE, BASE)
++    runs[5 * MIB] = (2 * MIB, vb._MEM_COMMIT, BASE)
++    runs[7 * MIB] = (SIZE, vb._MEM_RESERVE, BASE)  # clamp to original end
++    original = kernel.VirtualAlloc.side_effect
++
++    def allocate(ptr, nbytes, flags, protection):
++        if ptr.value == BASE + 7 * MIB:
++            assert nbytes == 25 * MIB
++            if fail_second:
++                return None
++            runs[7 * MIB] = (nbytes, vb._MEM_RESERVE, BASE)
++        return original(ptr, nbytes, flags, protection)
++
++    kernel.VirtualAlloc.side_effect = allocate
++    if fail_second:
++        assert r.restore() == (1, 4 * MIB)
++        assert r._retry_restore and r.release().reason == "restore_pending"
++        fail_second = False
++        assert r.restore() == (1, 25 * MIB)
++    else:
++        assert r.restore() == (2, 29 * MIB)
++    assert writes == [(MIB, 4 * MIB), (7 * MIB, 25 * MIB)]
++    assert not r.held_decommitted_bytes and not r._retry_restore
++
++
++@pytest.mark.parametrize("tail", [None, (0, vb._MEM_RESERVE, BASE), (SIZE, 0, BASE),
++                                  (SIZE, vb._MEM_COMMIT, BASE + MIB)])
++def test_uncertain_tail_blocks_all_writes_until_validated(memory, tail):
++    r, kernel, runs, _ = memory
++    runs[0] = (MIB, vb._MEM_RESERVE, BASE)
++    runs[MIB] = tail
++    assert r.restore() == (0, 0)
++    assert r.held_decommitted_bytes == SIZE and r._retry_restore
++    kernel.VirtualAlloc.assert_not_called()
++    runs[MIB] = (SIZE - MIB, vb._MEM_COMMIT, BASE)
++    assert r.restore() == (1, MIB)
++    assert not r.held_decommitted_bytes
++
++
++@pytest.mark.parametrize("partial", [True, False])
++def test_later_scan_cannot_forget_unvisited_or_partially_committed_range(memory, partial):
++    r, kernel, runs, _ = memory
++    runs[-BASE] = (BASE, vb._MEM_FREE, 0)
++    if partial:
++        runs[0] = (MIB, vb._MEM_COMMIT, BASE)
++        runs[MIB] = (SIZE - MIB, vb._MEM_RESERVE, BASE)
++    assert r.release().total_held_decommitted_bytes == SIZE
++    kernel.VirtualFree.assert_not_called()
++    assert r._decommitted == {BASE: SIZE} and BASE in r._judged
++
++
++@pytest.mark.parametrize("prefix", [35848192, 45219840, 63 * MIB])
++def test_reserved_replacement_with_free_tail_retires_stale_record(memory, prefix):
++    # The CUDA activity profiler can reuse the address of a former 64 MiB
++    # allocation for a smaller reservation. No part of it belongs to us.
++    r, kernel, runs, _ = memory
++    length = 64 * MIB
++    r._decommitted[BASE] = length
++    runs[0] = (prefix, vb._MEM_RESERVE, BASE)
++    # Ownership fields are undefined on MEM_FREE. Deliberately reuse BASE.
++    runs[prefix] = (length - prefix, vb._MEM_FREE, BASE)
++    assert r.restore(reason="model_unload") == (0, 0)
++    kernel.VirtualAlloc.assert_not_called()
++    r._start_pressure_guard_locked.assert_not_called()
++    assert BASE not in r._judged and not r.held_decommitted_bytes
++    assert r.can_re_release() and not r._retry_restore
++
++
++def test_short_free_gap_after_reserve_cannot_validate_whole_tail(memory):
++    r, kernel, runs, _ = memory
++    runs[0] = (MIB, vb._MEM_RESERVE, BASE)
++    runs[MIB] = (MIB, vb._MEM_FREE, 0)
++    assert r.restore() == (0, 0)
++    kernel.VirtualAlloc.assert_not_called()
++    assert r._retry_restore and r.held_decommitted_bytes == SIZE
++
++
++def test_driver_recommitted_middle_leaves_two_reserved_runs(memory):
++    # Recorded in a real 32 MiB reservation during mixed-K 4.50 generation.
++    r, _, runs, writes = memory
++    left = 12189696
++    right = 393216
++    runs[0] = (left, vb._MEM_RESERVE, BASE)
++    runs[left] = (20 * MIB, vb._MEM_COMMIT, BASE)
++    runs[SIZE - right] = (right, vb._MEM_RESERVE, BASE)
++    assert r.restore() == (2, 12 * MIB)
++    assert writes == [(0, left), (SIZE - right, right)]
++    assert not r.held_decommitted_bytes
++
++
++def test_recheck_gap_if_layout_changes_after_planning(memory):
++    r, kernel, runs, _ = memory
++    runs[0] = (MIB, vb._MEM_RESERVE, BASE)
++    runs[MIB] = (SIZE - MIB, vb._MEM_COMMIT, BASE)
++    original = kernel.VirtualQuery.side_effect
++
++    def query(ptr, info, size):
++        result = original(ptr, info, size)
++        if ptr.value == BASE + MIB:
++            runs[0] = (MIB, vb._MEM_COMMIT, BASE)
++        return result
++
++    kernel.VirtualQuery.side_effect = query
++    assert r.restore() == (0, 0) and r._retry_restore
++    assert r.restore() == (0, 0) and not r.held_decommitted_bytes
++    kernel.VirtualAlloc.assert_not_called()
 diff --git a/tools/audit_ptx.py b/tools/audit_ptx.py
 new file mode 100644
 index 00000000..5d59f442

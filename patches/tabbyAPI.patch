@@ -1,5 +1,5 @@
 diff --git a/backends/exllamav3/model.py b/backends/exllamav3/model.py
-index 0ffd17c..fdcdd8e 100644
+index 0ffd17c..e39b9b6 100644
 --- a/backends/exllamav3/model.py
 +++ b/backends/exllamav3/model.py
 @@ -1,10 +1,13 @@
@@ -34,6 +34,15 @@ index 0ffd17c..fdcdd8e 100644
      Model,
      Tokenizer,
  )
+@@ -38,7 +44,7 @@ from backends.exllamav3.sampler import (
+ )
+ from backends.exllamav3.utils import exllama_supports_nccl
+ from backends.exllamav3.vision import clear_image_embedding_cache, image_embedding_cache
+-from common.concurrency import iterate_in_threadpool
++from common.concurrency import finish_before_cancel, iterate_in_threadpool, model_load_lock
+ from common.gen_logging import (
+     format_settings,
+     log_generation_params,
 @@ -84,6 +90,9 @@ from endpoints.OAI.utils.tools import (
  # An entry holds the prompt text and its ids (8 bytes per token), so the cache
  # tops out around 100 MB with twenty 500k-token prompts
@@ -139,7 +148,22 @@ index 0ffd17c..fdcdd8e 100644
          # Template setup
          self.prompt_template = await find_prompt_template(
              kwargs.get("prompt_template"), model_directory
-@@ -1240,27 +1293,207 @@ class ExllamaV3Container:
+@@ -1223,12 +1276,13 @@ class ExllamaV3Container:
+ 
+         return model_card
+ 
+-    async def wait_for_jobs(self, skip_wait: bool = False):
++    async def wait_for_jobs(self, skip_wait: bool = False, *, retiring: bool = False):
+         """
+         Polling to wait for any active generation jobs to complete.
+ 
+         Args:
+             skip_wait: If True, cancel jobs immediately instead of waiting.
++            retiring: Allow teardown to close a generator with a latched error.
+         """
+ 
+         if not self.generator:
+@@ -1240,27 +1294,207 @@ class ExllamaV3Container:
                  "Immediately terminating all jobs. Clients will have their requests cancelled.\n"
              )
  
@@ -152,8 +176,15 @@ index 0ffd17c..fdcdd8e 100644
              await asyncio.sleep(0.01)
  
 -    # TODO: Wire up exllamav3's LoRA support once the API surface for it is decided
-+        if self.generator is not None and hasattr(self.generator, "wait_until_idle"):
-+            await self.generator.wait_until_idle()
++        gen = self.generator
++        if gen is not None and hasattr(gen, "wait_until_idle"):
++            try:
++                await gen.wait_until_idle()
++            except Exception as exc:
++                # A failed generator still needs close() to release its caches.
++                # No other operation may proceed as if it were quiescent.
++                if not retiring or getattr(gen, "error", None) is not exc:
++                    raise
 +
 +    def sync_decode_boost_state(self) -> bool:
 +        """Reconcile inner Generator's cached BOOST-03 flag after external lend/reclaim."""
@@ -321,35 +352,28 @@ index 0ffd17c..fdcdd8e 100644
 +            xlogger.error(incompatible)
 +            return {"success": [], "failure": names}
 +
-+        success: List[str] = []
-+        failure: List[str] = []
-+
-+        try:
-+            await self.load_lock.acquire()
-+
-+            # Wait for existing generation jobs to finish
++        async with model_load_lock(self):
 +            await self.wait_for_jobs(kwargs.get("skip_wait"))
-+
-+            async with self.pause_generator_idle():
-+                had_loras = bool(self.loras)
-+                if had_loras:
-+                    for loaded in self.loras:
-+                        loaded.lora.unload()
-+                    self.loras = []
-+
-+                success, failure = await self._attach_loras(lora_directory, loras)
-+
-+                # The weights changed under the prompt cache: its pages and recurrent
-+                # checkpoints would be reused for prompts they no longer match
-+                if success or had_loras:
-+                    await self.create_generator(lock_held=True)
-+        finally:
-+            self.load_lock.release()
-+
-+            async with self.load_condition:
-+                self.load_condition.notify_all()
-+
++            # Once weights change, finish the whole swap and cache invalidation
++            # even when the client disconnects during a background loader call.
++            success, failure = await finish_before_cancel(
++                self._replace_loras_locked(lora_directory, loras)
++            )
 +        return {"success": success, "failure": failure}
++
++    async def _replace_loras_locked(
++        self, directory: Optional[pathlib.Path], loras: List[dict]
++    ) -> Tuple[List[str], List[str]]:
++        async with self.pause_generator_idle():
++            had_loras = bool(self.loras)
++            for loaded in self.loras:
++                loaded.lora.unload()
++            self.loras = []
++            success, failure = await self._attach_loras(directory, loras) if loras else ([], [])
++            if success or had_loras:
++                # All prior prompt KV and recurrent state refer to different weights.
++                await self.create_generator(lock_held=True)
++            return success, failure
 +
 +    def get_loras(self) -> List[LoadedLora]:
 +        """The LoRAs currently applied to the model, in load order."""
@@ -358,7 +382,18 @@ index 0ffd17c..fdcdd8e 100644
  
      async def load_gen(self, progress_callback=None, **kwargs):
          """
-@@ -1285,6 +1518,17 @@ class ExllamaV3Container:
+@@ -1274,9 +1508,7 @@ class ExllamaV3Container:
+             Progress updates
+         """
+ 
+-        try:
+-            await self.load_lock.acquire()
+-
++        async with model_load_lock(self):
+             # Wait for existing generation jobs to finish
+             await self.wait_for_jobs(kwargs.get("skip_wait"))
+ 
+@@ -1285,6 +1517,17 @@ class ExllamaV3Container:
              async for value in iterate_in_threadpool(generator):
                  yield value
  
@@ -371,12 +406,73 @@ index 0ffd17c..fdcdd8e 100644
 +                    xlogger.error(incompatible)
 +                else:
 +                    lora_dir = getattr(self, "lora_dir", None) or pathlib.Path(config.lora.lora_dir)
-+                    await self._attach_loras(lora_dir.resolve(), initial_loras)
++                    await finish_before_cancel(self._attach_loras(lora_dir.resolve(), initial_loras))
 +
              # Warm up before the generator attaches to the cache: the passes
              # write into its leading pages and borrow recurrent-state slots
              if self.warmup_enabled:
-@@ -1379,11 +1623,42 @@ class ExllamaV3Container:
+@@ -1292,7 +1535,7 @@ class ExllamaV3Container:
+                     yield value
+ 
+             # Create async generator
+-            await self.create_generator()
++            await self.create_generator(lock_held=True)
+ 
+             # Clean up any extra vram usage from torch and cuda
+             # (Helps reduce VRAM bottlenecking on Windows)
+@@ -1302,11 +1545,6 @@ class ExllamaV3Container:
+             # Cleanup and update model load state
+             self.loaded = True
+             xlogger.info(f"Model loaded in {time.perf_counter() - load_start:.1f} s")
+-        finally:
+-            self.load_lock.release()
+-
+-            async with self.load_condition:
+-                self.load_condition.notify_all()
+ 
+     async def warmup_gen(self):
+         """
+@@ -1352,22 +1590,24 @@ class ExllamaV3Container:
+         started = time.perf_counter()
+         task = loop.run_in_executor(None, run)
+         announced = False
+-        while True:
+-            item = await progress.get()
+-            if item is finished:
+-                break
+-            done, total = item
+-            if not announced:
+-                announced = True
+-                yield 0, total
+-            yield done, total
+-
+-        # The sentinel is queued from the worker before the executor future
+-        # resolves, so wait for the result rather than reading it
+         try:
+-            failures = await task
+-        except Exception as exc:
+-            xlogger.warning(f"Warmup failed and was skipped: {exc}")
++            while True:
++                item = await progress.get()
++                if item is finished:
++                    break
++                done, total = item
++                if not announced:
++                    announced = True
++                    yield 0, total
++                yield done, total
++        finally:
++            # Do not release the model lock with a CUDA warmup still running.
++            try:
++                failures = await finish_before_cancel(task)
++            except Exception as exc:
++                xlogger.warning(f"Warmup failed and was skipped: {exc}")
++                failures = None
++        if failures is None:
+             return
+ 
+         elapsed = time.perf_counter() - started
+@@ -1379,11 +1619,64 @@ class ExllamaV3Container:
          else:
              xlogger.info(f"Warmup finished in {elapsed:.1f} s")
  
@@ -386,30 +482,52 @@ index 0ffd17c..fdcdd8e 100644
 +            return
 +        t0 = time.perf_counter()
 +        xlogger.info("[lazy-vision] Loading vision tower on demand...")
-+        for _ in self.vision_model.load_gen(
-+            reserve_per_device=None if self.gpu_split else self.autosplit_reserve,
-+            use_per_device=self.gpu_split or None,
-+            drop_tensor_cache=False,
-+        ):
-+            pass
-+        self._vision_loaded = True
-+        xlogger.info(f"[lazy-vision] Vision tower loaded in {time.perf_counter() - t0:.2f}s.")
++        for attempt in range(2):
++            if torch.cuda.is_available():
++                # Text prefill may have left large idle blocks in the CUDA pool
++                # even after the model yielded all its optional expert slots.
++                torch.cuda.empty_cache()
++            try:
++                for _ in self.vision_model.load_gen(
++                    reserve_per_device=None if self.gpu_split else self.autosplit_reserve,
++                    use_per_device=self.gpu_split or None,
++                    drop_tensor_cache=False,
++                ):
++                    pass
++            except BaseException as exc:
++                # A split load can fail after earlier layers have allocated
++                # weights. The public unload method skips an incomplete load.
++                self._release_vision_sync()
++                if attempt or not isinstance(exc, RuntimeError) or not (
++                    isinstance(exc, torch.cuda.OutOfMemoryError)
++                    or "insufficient vram" in str(exc).lower()
++                    or "out of memory" in str(exc).lower()
++                ):
++                    raise
++                xlogger.warning("[lazy-vision] Insufficient memory. Retrying once after cleanup.")
++            else:
++                self._vision_loaded = True
++                xlogger.info(f"[lazy-vision] Vision tower loaded in {time.perf_counter() - t0:.2f}s.")
++                return
 +
 +    @torch.inference_mode()
 +    def unload_vision_lazy_sync(self):
 +        if not self.use_vision or self.vision_model is None or not self._vision_loaded:
 +            return
++        self._release_vision_sync()
++        xlogger.info("[lazy-vision] Vision tower unloaded.")
++
++    def _release_vision_sync(self):
++        self._vision_loaded = False
 +        self.vision_model.unload()
 +        if self.config is not None and getattr(self.config, "stc", None) is not None:
 +            for fn in list(self.config.stc.handles):
 +                self.config.stc.release_file(fn)
-+        self._vision_loaded = False
 +        gc.collect()
 +        if torch.cuda.is_available():
 +            torch.cuda.empty_cache()
 +        if hasattr(torch._C, "_host_emptyCache"):
 +            torch._C._host_emptyCache()
-+        xlogger.info("[lazy-vision] Vision tower unloaded back to 0 MiB RAM.")
 +
      @torch.inference_mode()
      def load_model_sync(self, progress_callback=None):
@@ -420,7 +538,7 @@ index 0ffd17c..fdcdd8e 100644
              for value in self.vision_model.load_gen(
                  reserve_per_device=None if self.gpu_split else self.autosplit_reserve,
                  use_per_device=self.gpu_split or None,
-@@ -1391,6 +1666,7 @@ class ExllamaV3Container:
+@@ -1391,6 +1684,7 @@ class ExllamaV3Container:
              ):
                  if value:
                      yield value
@@ -428,7 +546,7 @@ index 0ffd17c..fdcdd8e 100644
  
          if self.draft_loads_separately:
              for value in self.draft_model.load_gen(
-@@ -1437,7 +1713,7 @@ class ExllamaV3Container:
+@@ -1437,7 +1731,7 @@ class ExllamaV3Container:
              if value:
                  yield value
  
@@ -437,7 +555,7 @@ index 0ffd17c..fdcdd8e 100644
          """
          Create and save a Exllama generator class.
  
-@@ -1446,15 +1722,21 @@ class ExllamaV3Container:
+@@ -1446,15 +1740,21 @@ class ExllamaV3Container:
          replacement is constructed. close() is what actually frees the old
          generator's host-side caches: the failed jobs and their tracebacks keep
          the object itself reachable for a while, so the collection is best-effort.
@@ -448,76 +566,83 @@ index 0ffd17c..fdcdd8e 100644
 +                nor released here, and running jobs are not cancelled.
          """
  
-         try:
-             # Don't acquire locks unless a model is loaded
+-        try:
+-            # Don't acquire locks unless a model is loaded
++        recreating = self.loaded and not lock_held
++        async with model_load_lock(self, acquire=recreating):
++            if recreating and not self.loaded:
++                return  # an unload won the race while recovery was waiting
              if self.loaded:
 -                await self.load_lock.acquire()
-+                if not lock_held:
-+                    await self.load_lock.acquire()
- 
+-
 -                # Immediately cancel all jobs
 -                await self.wait_for_jobs(skip_wait=True)
++                if recreating:
 +                    # Immediately cancel all jobs
-+                    await self.wait_for_jobs(skip_wait=True)
++                    await self.wait_for_jobs(skip_wait=True, retiring=True)
  
                  # Retire the previous generator before replacing it. Cancelling the
                  # jobs alone leaves its iteration task alive, parked on an emptied
-@@ -1541,8 +1823,9 @@ class ExllamaV3Container:
+@@ -1539,14 +1839,6 @@ class ExllamaV3Container:
+                     f"{stats['disk_used_bytes'] / 1024**3:.2f} GB of "
+                     f"{stats['disk_max_bytes'] / 1024**3:.2f} GB."
                  )
-         finally:
-             # This means the generator is being recreated
+-        finally:
+-            # This means the generator is being recreated
 -            # The load lock is already released in the load function
 -            if self.loaded:
-+            # The load lock is already released in the load function, and a
-+            # caller that holds it (lock_held) releases it itself
-+            if self.loaded and not lock_held:
-                 self.load_lock.release()
+-                self.load_lock.release()
+-
+-                async with self.load_condition:
+-                    self.load_condition.notify_all()
  
-                 async with self.load_condition:
-@@ -1557,9 +1840,32 @@ class ExllamaV3Container:
+     async def unload(self, loras_only: bool = False, **kwargs):
+         """
+@@ -1557,20 +1849,19 @@ class ExllamaV3Container:
              **kwargs: Additional unloading options (e.g., shutdown).
          """
  
 -        # Nothing to do for LoRA-only unloads until LoRAs are hooked up
+-        if loras_only:
+-            xlogger.error("LoRA unloading is not hooked up to the ExLlamaV3 backend yet.")
+-            return
+-
+-        # Used when shutting down the server
+-        do_shutdown = kwargs.get("shutdown")
+-
+-        try:
+-            if not do_shutdown:
+-                await self.load_lock.acquire()
+-
+-                # Wait for other jobs to finish
 +        # LoRA-only unloads rebuild the generator, which drops its prompt cache:
 +        # the cached K/V pages were computed with the adapters applied
-         if loras_only:
--            xlogger.error("LoRA unloading is not hooked up to the ExLlamaV3 backend yet.")
-+            try:
-+                await self.load_lock.acquire()
++        async with model_load_lock(self):
++            if loras_only:
+                 await self.wait_for_jobs(kwargs.get("skip_wait"))
++                if self.loras:
++                    await finish_before_cancel(self._replace_loras_locked(None, []))
++                    xlogger.info("Loras unloaded.")
++                return
 +
-+                # Wait for other jobs to finish
-+                await self.wait_for_jobs(kwargs.get("skip_wait"))
-+
-+                if not self.loras:
-+                    return
-+
-+                async with self.pause_generator_idle():
-+                    for loaded in self.loras:
-+                        loaded.lora.unload()
-+
-+                    self.loras = []
-+                    await self.create_generator(lock_held=True)
-+
-+                xlogger.info("Loras unloaded.")
-+            finally:
-+                self.load_lock.release()
-+
-+                async with self.load_condition:
-+                    self.load_condition.notify_all()
-+
-             return
++            if not kwargs.get("shutdown"):
++                await self.wait_for_jobs(kwargs.get("skip_wait"), retiring=True)
++            self.loaded = False
  
-         # Used when shutting down the server
-@@ -1583,6 +1889,7 @@ class ExllamaV3Container:
+             # Clear the image embedding cache
+             clear_image_embedding_cache()
+@@ -1582,7 +1873,9 @@ class ExllamaV3Container:
+                 await self.generator.close()
                  self.generator = None
  
-             self.model.unload()
+-            self.model.unload()
++            if self.model is not None:
++                self.model.unload()
 +            self.loras = []
              self.model = None
              self.config = None
              self.cache = None
-@@ -1594,8 +1901,10 @@ class ExllamaV3Container:
+@@ -1594,20 +1887,16 @@ class ExllamaV3Container:
                  self.draft_config = None
                  self.draft_cache = None
  
@@ -530,7 +655,19 @@ index 0ffd17c..fdcdd8e 100644
                  self.vision_model = None
  
              gc.collect()
-@@ -1670,6 +1979,49 @@ class ExllamaV3Container:
+             torch.cuda.empty_cache()
+ 
+             xlogger.info("Model unloaded.")
+-        finally:
+-            if not do_shutdown:
+-                self.load_lock.release()
+-
+-                async with self.load_condition:
+-                    self.load_condition.notify_all()
+ 
+     def find_bos_token(self) -> Optional[int]:
+         """
+@@ -1670,6 +1959,49 @@ class ExllamaV3Container:
              cache.popitem(last=False)
          return ids
  
@@ -580,7 +717,7 @@ index 0ffd17c..fdcdd8e 100644
      def encode_tokens(self, text: str, **kwargs) -> List[int]:
          """
          Encodes a string of text into a list of token IDs.
-@@ -1763,6 +2115,31 @@ class ExllamaV3Container:
+@@ -1763,6 +2095,31 @@ class ExllamaV3Container:
              self.generator.generator.max_draft_tokens,
          )
  
@@ -612,7 +749,7 @@ index 0ffd17c..fdcdd8e 100644
      async def generate(
          self,
          request_id: str,
-@@ -1841,6 +2218,7 @@ class ExllamaV3Container:
+@@ -1841,6 +2198,7 @@ class ExllamaV3Container:
          channel_parser=None,
          label: Optional[str] = None,
          return_logits: bool = False,
@@ -620,7 +757,37 @@ index 0ffd17c..fdcdd8e 100644
      ) -> AsyncIterator[Dict[str, Any]]:
          """
          Generates a response iteratively (streaming) for a given prompt.
-@@ -1895,6 +2273,7 @@ class ExllamaV3Container:
+@@ -1869,22 +2227,14 @@ class ExllamaV3Container:
+             Generation chunks
+         """
+ 
+-        try:
+-            # Wait for load lock to be freed before processing
+-            # Mainly used for loras and other operations where the class is available
+-            async with self.load_condition:
+-                await self.load_condition.wait_for(lambda: not self.load_lock.locked())
+-
+-            # If the model is being unloaded, don't accept new requests
+-            if not self.loaded:
+-                raise RuntimeError(
+-                    "Model is being unloaded. Cannot process new generation requests."
+-                )
+-
+-            # Mark that the job is running
+-            self.active_job_ids[request_id] = None
++        # A waiter cancelled before admission owns no entry to clean up.
++        async with self.load_condition:
++            await self.load_condition.wait_for(lambda: not self.load_lock.locked())
++        if not self.loaded:
++            raise RuntimeError("Model is being unloaded. Cannot process new generation requests.")
+ 
+-            # Yield from the internal generator
++        self.active_job_ids[request_id] = None
++        try:
+             async for generation_chunk in self.generate_gen(
+                 request_id=request_id,
+                 prompt=prompt,
+@@ -1895,11 +2245,11 @@ class ExllamaV3Container:
                  channel_parser=channel_parser,
                  label=label,
                  return_logits=return_logits,
@@ -628,16 +795,38 @@ index 0ffd17c..fdcdd8e 100644
              ):
                  yield generation_chunk
          finally:
-@@ -1988,7 +2367,7 @@ class ExllamaV3Container:
+-            # Clean up and remove the job from active IDs
+-            del self.active_job_ids[request_id]
++            self.active_job_ids.pop(request_id, None)
+ 
+     async def _explore_job(
+         self,
+@@ -1988,12 +2338,18 @@ class ExllamaV3Container:
              raise RuntimeError("Model is being unloaded. Cannot process new generation requests.")
  
          add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
 -        input_ids = self.encode_prompt(
-+        input_ids = await self.encode_prompt_async(
-             prompt,
-             add_bos=add_bos_token and self.bos_token_id is not None,
-             encode_special_tokens=True,
-@@ -2365,7 +2744,7 @@ class ExllamaV3Container:
+-            prompt,
+-            add_bos=add_bos_token and self.bos_token_id is not None,
+-            encode_special_tokens=True,
+-            embeddings=[],
+-        )
++        # Make an in-flight encode visible to model swaps. The remaining setup
++        # up to JobGroup registration below does not yield to the event loop.
++        self.active_job_ids[request_id] = None
++        try:
++            input_ids = await self.encode_prompt_async(
++                prompt,
++                add_bos=add_bos_token and self.bos_token_id is not None,
++                encode_special_tokens=True,
++                embeddings=[],
++            )
++        finally:
++            self.active_job_ids.pop(request_id, None)
+         context_len = input_ids.size(dim=-1)
+         validate_context_requirements(
+             context_len,
+@@ -2365,7 +2721,7 @@ class ExllamaV3Container:
  
          # Prompt
          prompt_tokens = result.get("prompt_tokens")
@@ -646,7 +835,7 @@ index 0ffd17c..fdcdd8e 100644
          prompt_time = round(result.get("time_prefill"), 2)
          prompt_ts = (
              "Indeterminate"
-@@ -2480,6 +2859,27 @@ class ExllamaV3Container:
+@@ -2480,6 +2836,27 @@ class ExllamaV3Container:
              or self.generator.error is not None
          )
  
@@ -674,7 +863,7 @@ index 0ffd17c..fdcdd8e 100644
      async def _recover_from_generation_error(self, ex: Exception, job):
          """
          Handle an exception raised while consuming a job. Recreating the generator cancels
-@@ -2491,6 +2891,36 @@ class ExllamaV3Container:
+@@ -2491,6 +2868,36 @@ class ExllamaV3Container:
          """
  
          if self._generator_latched():
@@ -711,7 +900,7 @@ index 0ffd17c..fdcdd8e 100644
              # Every request in flight at the latch gets the same error and
              # lands here; one recreation serves them all
              pending = getattr(self, "recreate_task", None)
-@@ -2529,6 +2959,7 @@ class ExllamaV3Container:
+@@ -2529,6 +2936,7 @@ class ExllamaV3Container:
          channel_parser=None,
          label: Optional[str] = None,
          return_logits: bool = False,
@@ -719,7 +908,7 @@ index 0ffd17c..fdcdd8e 100644
      ):
          """
          Create generator function for prompt completion.
-@@ -2569,7 +3000,7 @@ class ExllamaV3Container:
+@@ -2569,7 +2977,7 @@ class ExllamaV3Container:
          # ) and gen_settings.token_repetition_range == -1
  
          prompts = [prompt]
@@ -728,7 +917,7 @@ index 0ffd17c..fdcdd8e 100644
          add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
          add_bos_token = add_bos_token and self.bos_token_id is not None
          grammar_handler = ExLlamaV3Grammar()
-@@ -2586,15 +3017,18 @@ class ExllamaV3Container:
+@@ -2586,15 +2994,18 @@ class ExllamaV3Container:
          stop_conditions += self.config.eos_token_id_list
          stop_conditions = list(set(stop_conditions))
  
@@ -756,7 +945,7 @@ index 0ffd17c..fdcdd8e 100644
  
          # The first index will always be the positive prompt
          context_len = input_ids[0].size(dim=-1)
-@@ -2759,7 +3193,11 @@ class ExllamaV3Container:
+@@ -2759,7 +3170,11 @@ class ExllamaV3Container:
                  return_logits=return_logits,
                  max_rq_tokens=max_rq_tokens,
                  stop_on_loop=bool(params.loop_detect),
@@ -770,10 +959,10 @@ index 0ffd17c..fdcdd8e 100644
                      []
                      if in_reasoning and not (phases.engine_trigger or phases.gated)
 diff --git a/backends/exllamav3/vision.py b/backends/exllamav3/vision.py
-index c2cd150..9794ead 100644
+index c2cd150..145e0f1 100644
 --- a/backends/exllamav3/vision.py
 +++ b/backends/exllamav3/vision.py
-@@ -1,9 +1,15 @@
+@@ -1,11 +1,19 @@
  """Vision utilities for ExLlamaV3."""
  
 +import asyncio
@@ -781,15 +970,21 @@ index c2cd150..9794ead 100644
 +import os
 +import time
  from collections import OrderedDict
- from hashlib import blake2b
+-from hashlib import blake2b
++from hashlib import blake2b, sha256
  from typing import TYPE_CHECKING, Iterable, Optional
  
 +import torch
++from PIL import Image
 +
++from common.concurrency import finish_before_cancel, model_load_lock
  from common.optional_dependencies import dependencies
- from common.image_util import get_image
+-from common.image_util import get_image
++from common.image_util import get_image, load_image_pixels
  from common.logger import xlogger
-@@ -17,6 +23,7 @@ if TYPE_CHECKING:
+ 
+ # Since this is used outside the Exl3 backend, the dependency
+@@ -17,12 +25,19 @@ if TYPE_CHECKING:
      from backends.exllamav3.model import ExllamaV3Container
  
  DEFAULT_CACHE_MB = 1024
@@ -797,7 +992,19 @@ index c2cd150..9794ead 100644
  
  
  def image_key(url: str) -> bytes:
-@@ -31,6 +38,27 @@ def embedding_nbytes(embedding) -> int:
+     return blake2b(url.encode("utf-8"), digest_size=16).digest()
+ 
+ 
++def _url_fingerprint(url: str) -> bytes:
++    # Keep a second, independent identity check without retaining full data URIs
++    # in either cache. The stable-index registry outlives embedding eviction.
++    return sha256(url.encode("utf-8")).digest()
++
++
+ def embedding_nbytes(embedding) -> int:
+     """Storage size of an MMEmbedding: the embedding tensor plus any deepstack tensors."""
+ 
+@@ -31,6 +46,27 @@ def embedding_nbytes(embedding) -> int:
      return sum(t.numel() * t.element_size() for t in tensors if t is not None)
  
  
@@ -825,7 +1032,7 @@ index c2cd150..9794ead 100644
  class ImageEmbeddingCache:
      """
      LRU cache of image embeddings keyed by image URL, bounded by the storage size
-@@ -40,10 +68,17 @@ class ImageEmbeddingCache:
+@@ -40,10 +76,17 @@ class ImageEmbeddingCache:
      context with more images than the budget holds is cached only as far as the
      budget allows, instead of every image evicting the previous one and defeating
      the cache for the whole context on the next turn.
@@ -838,12 +1045,20 @@ index c2cd150..9794ead 100644
      """
  
      def __init__(self, capacity_mb: int = DEFAULT_CACHE_MB):
-         self._entries: OrderedDict[bytes, tuple[str, "MMEmbedding", int]] = OrderedDict()
-+        self._stable_indices: OrderedDict[tuple[bytes, int, int, bytes], tuple[str, int]] = OrderedDict()
+-        self._entries: OrderedDict[bytes, tuple[str, "MMEmbedding", int]] = OrderedDict()
++        self._entries: OrderedDict[bytes, tuple[bytes, "MMEmbedding", int]] = OrderedDict()
++        self._stable_indices: OrderedDict[tuple[bytes, int, int, bytes], tuple[bytes, int]] = OrderedDict()
          self.capacity_bytes = 0
          self.size_bytes = 0
          self.configure(capacity_mb)
-@@ -69,6 +104,31 @@ class ImageEmbeddingCache:
+@@ -63,12 +106,38 @@ class ImageEmbeddingCache:
+ 
+     def get(self, key: bytes, url: str) -> Optional["MMEmbedding"]:
+         entry = self._entries.get(key)
+-        if entry is None or entry[0] != url:
++        if entry is None or entry[0] != _url_fingerprint(url):
+             return None
+ 
          self._entries.move_to_end(key)
          return entry[1]
  
@@ -860,14 +1075,15 @@ index c2cd150..9794ead 100644
 +        fp = _embedding_content_fingerprint(embedding)
 +        reg_key = (key, int(mm_length), int(full_length), fp)
 +        existing = self._stable_indices.get(reg_key)
-+        if existing is not None and existing[0] == url:
++        url_fp = _url_fingerprint(url)
++        if existing is not None and existing[0] == url_fp:
 +            self._stable_indices.move_to_end(reg_key)
 +            saved_first = existing[1]
 +            if saved_first != first_index and hasattr(embedding, "reassign_index"):
 +                embedding.reassign_index(saved_first)
 +            return
 +
-+        self._stable_indices[reg_key] = (url, int(first_index))
++        self._stable_indices[reg_key] = (url_fp, int(first_index))
 +        self._stable_indices.move_to_end(reg_key)
 +        while len(self._stable_indices) > MAX_STABLE_INDEX_ENTRIES:
 +            self._stable_indices.popitem(last=False)
@@ -875,7 +1091,14 @@ index c2cd150..9794ead 100644
      def put(self, key: bytes, url: str, embedding, protected: Iterable[bytes] = ()) -> bool:
          """
          Store an embedding, evicting least recently used entries to make room.
-@@ -95,6 +155,7 @@ class ImageEmbeddingCache:
+@@ -89,12 +158,13 @@ class ImageEmbeddingCache:
+         if self.size_bytes + size > self.capacity_bytes:
+             return False
+ 
+-        self._entries[key] = (url, embedding, size)
++        self._entries[key] = (_url_fingerprint(url), embedding, size)
+         self.size_bytes += size
+         return True
  
      def clear(self):
          self._entries.clear()
@@ -883,7 +1106,7 @@ index c2cd150..9794ead 100644
          self.size_bytes = 0
  
      def _remove(self, key: bytes):
-@@ -114,31 +175,79 @@ class ImageEmbeddingCache:
+@@ -114,31 +184,79 @@ class ImageEmbeddingCache:
  image_embedding_cache = ImageEmbeddingCache()
  
  
@@ -985,10 +1208,36 @@ index c2cd150..9794ead 100644
      size = embedding_nbytes(embedding)
  
      xlogger.debug(
-@@ -160,5 +269,164 @@ async def get_image_embedding_exl3(
+@@ -160,5 +278,169 @@ async def get_image_embedding_exl3(
      return embedding, cached
  
  
++def _close_source(image) -> None:
++    if isinstance(image, Image.Image):
++        image.close()
++
++
++@contextlib.asynccontextmanager
++async def _fetch_images(missing):
++    """Open outside the model lock and clean up any unconsumed files on exit."""
++    sources = {}
++    try:
++        for key, url in missing:
++            sources[key, url] = await get_image(url)
++        yield sources
++    finally:
++        for image in sources.values():
++            _close_source(image)
++
++
++def _encode_image(vision_model, tokenizer, image):
++    # Keep lazy decoding on the existing worker. Only decoder errors are
++    # client errors. Engine errors still propagate with their original type.
++    if isinstance(image, Image.Image):
++        load_image_pixels(image)
++    return vision_model.get_image_embeddings(tokenizer=tokenizer, image=image, text_alias=None)
++
++
 +async def get_image_embeddings_batch_exl3(
 +    container: "ExllamaV3Container",
 +    urls: list[str],
@@ -1025,81 +1274,79 @@ index c2cd150..9794ead 100644
 +    if not missing:
 +        return [resolved[(key, url)] for key, url in zip(keys, urls)]
 +
-+    # Fetch/decode raw images outside load_lock so slow I/O never stalls active inference.
-+    fetched_images: list[tuple[bytes, str, object]] = []
-+    for key, url in missing:
-+        fetched_images.append((key, url, await get_image(url)))
++    # A loaded lazy tower may belong to another request which is about to unload it.
++    # Decide whether to load or lend only after acquiring the model lock.
++    async with _fetch_images(missing) as sources, model_load_lock(container):
++        if not getattr(container, "loaded", True) or container.vision_model is None:
++            raise RuntimeError("Model was unloaded while fetching images.")
++        still_missing = []
++        for key, url in missing:
++            embedding = image_embedding_cache.get(key, url)
++            if embedding is None:
++                still_missing.append((key, url))
++            else:
++                _close_source(sources.pop((key, url)))
++                protected_set.add(key)
++                resolved[(key, url)] = (embedding, True)
 +
-+    need_micro_lend, lend_mb = _should_micro_lend_vision(container)
-+    lazy_vision = bool(getattr(container, "_vision_lazy", False))
-+    lazy_unload = (
-+        lazy_vision
-+        and os.environ.get("EXL3_VISION_LAZY_UNLOAD", "1").strip().lower()
-+        not in ("", "0", "false", "off")
-+    )
-+    need_load_vision = lazy_vision and not getattr(container, "_vision_loaded", True)
-+
-+    if need_micro_lend or need_load_vision:
-+        t0 = time.perf_counter()
-+        await container.load_lock.acquire()
-+        lent_bytes = 0
-+        exl_model = getattr(container, "model", None)
-+        vision_loaded_here = False
-+        try:
++        if still_missing:
 +            async with _pause_generator_idle(container):
++                await container.wait_for_jobs()
++                do_lend, lend_mb = _should_micro_lend_vision(container)
++                lazy_unload = (
++                    getattr(container, "_vision_lazy", False)
++                    and os.environ.get("EXL3_VISION_LAZY_UNLOAD", "1").strip().lower()
++                    not in ("", "0", "false", "off")
++                )
++                exl_model = getattr(container, "model", None)
++                lent_bytes = 0
++                t0 = time.perf_counter()
++
++                def _lend():
++                    # Publish the result even when the caller was cancelled during the DMA.
++                    nonlocal lent_bytes
++                    lent_bytes = exl_model.lend_vram(lend_mb * 1024 * 1024, 22)
++                    _sync_decode_boost_state(container)
++
++                def _reclaim():
++                    torch.cuda.empty_cache()
++                    restored = exl_model.reclaim_vram()
++                    _sync_decode_boost_state(container)
++                    return restored
++
++                async def _run(fn, **kwargs):
++                    return await finish_before_cancel(_run_generator_locked(container, fn, **kwargs))
++
 +                try:
-+                    # Re-check cache after acquiring load_lock in case a concurrent request populated it.
-+                    still_missing: list[tuple[bytes, str, object]] = []
-+                    for key, url, image in fetched_images:
-+                        embedding = image_embedding_cache.get(key, url)
-+                        if embedding is not None:
-+                            protected_set.add(key)
-+                            resolved[(key, url)] = (embedding, True)
-+                        else:
-+                            still_missing.append((key, url, image))
-+
-+                    if still_missing:
-+                        do_lend, lend_mb = _should_micro_lend_vision(container)
-+                        need_load_now = not getattr(container, "_vision_loaded", True)
-+                        if (do_lend and exl_model is not None) or need_load_now:
-+                            await container.wait_for_jobs()
-+                        if do_lend and exl_model is not None:
-+                            def _do_lend():
-+                                freed_b = exl_model.lend_vram(lend_mb * 1024 * 1024, 22)
-+                                _sync_decode_boost_state(container)
-+                                return freed_b
-+                            lent_bytes = await _run_generator_locked(container, _do_lend)
-+                            if lent_bytes > 0:
-+                                xlogger.info(
-+                                    f"[elastic-vision] Temporarily lent {lent_bytes / (1024 * 1024):.1f} MiB "
-+                                    f"MoE VRAM before batch vision encoding ({len(still_missing)} image(s))."
-+                                )
-+                        if need_load_now:
-+                            await asyncio.to_thread(container.ensure_vision_loaded_sync)
-+                            vision_loaded_here = True
-+
-+                        for key, url, image in still_missing:
-+                            embedding = await asyncio.to_thread(
-+                                container.vision_model.get_image_embeddings,
-+                                tokenizer=container.tokenizer,
-+                                image=image,
-+                                text_alias=None,
++                    if do_lend and exl_model is not None:
++                        await _run(_lend)
++                        if lent_bytes > 0:
++                            xlogger.info(
++                                f"[elastic-vision] Temporarily lent {lent_bytes / (1024 * 1024):.1f} MiB "
++                                f"MoE VRAM before batch vision encoding ({len(still_missing)} image(s))."
 +                            )
-+                            resolved[(key, url)] = _store_and_log_embedding(
-+                                key, url, embedding, protected_set
-+                            )
++                    if not getattr(container, "_vision_loaded", True):
++                        await _run(container.ensure_vision_loaded_sync)
++                    for key, url in still_missing:
++                        embedding = await _run(
++                            _encode_image,
++                            vision_model=container.vision_model,
++                            tokenizer=container.tokenizer,
++                            image=sources[key, url],
++                        )
++                        # The worker has finished with this image. Holding all decoded
++                        # pixels until the end of a large batch costs several MiB per page.
++                        _close_source(sources.pop((key, url)))
++                        resolved[(key, url)] = _store_and_log_embedding(
++                            key, url, embedding, protected_set
++                        )
 +                finally:
 +                    try:
-+                        if lazy_unload and (vision_loaded_here or getattr(container, "_vision_loaded", False)):
-+                            await asyncio.to_thread(container.unload_vision_lazy_sync)
++                        if lazy_unload and getattr(container, "_vision_loaded", False):
++                            await _run(container.unload_vision_lazy_sync)
 +                    finally:
-+                        if lent_bytes > 0 and exl_model is not None:
-+                            def _do_reclaim():
-+                                torch.cuda.empty_cache()
-+                                restored_b = exl_model.reclaim_vram()
-+                                _sync_decode_boost_state(container)
-+                                return restored_b
-+                            restored = await _run_generator_locked(container, _do_reclaim)
++                        if lent_bytes > 0:
++                            restored = await _run(_reclaim)
 +                            if restored > 0:
 +                                xlogger.info(
 +                                    f"[elastic-vision] Reclaimed {restored / (1024 * 1024):.1f} MiB "
@@ -1110,25 +1357,6 @@ index c2cd150..9794ead 100644
 +                                    f"[elastic-vision] Vision encoding finished in {time.perf_counter() - t0:.2f}s "
 +                                    "(VRAM headroom was supplied by BOOST-03 yield; base slots unchanged)."
 +                                )
-+        finally:
-+            container.load_lock.release()
-+            async with container.load_condition:
-+                container.load_condition.notify_all()
-+    else:
-+        for key, url, image in fetched_images:
-+            embedding = image_embedding_cache.get(key, url)
-+            if embedding is not None:
-+                protected_set.add(key)
-+                resolved[(key, url)] = (embedding, True)
-+                continue
-+            embedding = container.vision_model.get_image_embeddings(
-+                tokenizer=container.tokenizer,
-+                image=image,
-+                text_alias=None,
-+            )
-+            resolved[(key, url)] = _store_and_log_embedding(
-+                key, url, embedding, protected_set
-+            )
 +
 +    return [resolved[(key, url)] for key, url in zip(keys, urls)]
 +
@@ -1150,6 +1378,122 @@ index c2cd150..9794ead 100644
 +
  def clear_image_embedding_cache():
      image_embedding_cache.clear()
+diff --git a/common/concurrency.py b/common/concurrency.py
+index 8939432..a99b782 100644
+--- a/common/concurrency.py
++++ b/common/concurrency.py
+@@ -2,7 +2,50 @@
+ 
+ import asyncio
+ from fastapi.concurrency import run_in_threadpool  # noqa
+-from typing import AsyncGenerator, Generator
++from typing import AsyncGenerator, Awaitable, Generator, TypeVar
++from contextlib import asynccontextmanager
++
++from anyio import CancelScope
++
++_T = TypeVar("_T")
++
++
++async def finish_before_cancel(work: Awaitable[_T]) -> _T:
++    """Keep a non-interruptible operation inside its caller's lock through cancellation.
++
++    Cancelling a thread await does not stop the thread. Keep a strong reference and
++    join it before propagating cancellation, including repeated ASGI disconnects.
++    """
++    task = asyncio.ensure_future(work)
++    try:
++        return await asyncio.shield(task)
++    except asyncio.CancelledError:
++        # AnyIO can repeatedly deliver cancellation at each checkpoint. Also tolerate
++        # independent Task.cancel() calls, which bypass the AnyIO shield.
++        with CancelScope(shield=True):
++            while not task.done():
++                try:
++                    await asyncio.shield(task)
++                except asyncio.CancelledError:
++                    continue
++            if not task.cancelled():
++                task.result()  # propagate a real failure in the protected operation
++        raise
++
++
++@asynccontextmanager
++async def model_load_lock(container, *, acquire: bool = True):
++    """Only the task which acquired the model lock may release it and wake requests."""
++    if not acquire:
++        yield
++        return
++    await container.load_lock.acquire()
++    try:
++        yield
++    finally:
++        container.load_lock.release()
++        async with container.load_condition:
++            container.load_condition.notify_all()
+ 
+ 
+ # Originally from https://github.com/encode/starlette/blob/master/starlette/concurrency.py
+@@ -27,6 +70,6 @@ async def iterate_in_threadpool(generator: Generator) -> AsyncGenerator:
+ 
+     while True:
+         try:
+-            yield await asyncio.to_thread(gen_next, generator)
++            yield await finish_before_cancel(asyncio.to_thread(gen_next, generator))
+         except _StopIteration:
+             break
+diff --git a/common/image_util.py b/common/image_util.py
+index 9790cfe..7c6f8f8 100644
+--- a/common/image_util.py
++++ b/common/image_util.py
+@@ -1,5 +1,6 @@
+ import aiohttp
+ import base64
++import binascii
+ import io
+ import re
+ 
+@@ -12,13 +13,29 @@ from common.networking import (
+ from common.tabby_config import config
+ 
+ 
+-async def get_image(url: str) -> Image:
++def _bad_image() -> HTTPException:
++    # The request may contain a complete inline image. Do not echo the payload.
++    return HTTPException(400, "Invalid or incomplete image data.")
++
++
++def load_image_pixels(image: Image.Image) -> None:
++    """Pillow can accept the header and only discover a damaged file during load."""
++    try:
++        image.load()
++    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
++        raise _bad_image() from exc
++
++
++async def get_image(url: str) -> Image.Image:
+     if url.startswith("data:image"):
+         # Handle base64 image
+         match = re.match(r"^data:image\/[a-zA-Z0-9]+;base64,(.*)$", url)
+         if match:
+             base64_image = match.group(1)
+-            bytes_image = base64.b64decode(base64_image)
++            try:
++                bytes_image = base64.b64decode(base64_image)
++            except (binascii.Error, ValueError) as exc:
++                raise _bad_image() from exc
+         else:
+             error_message = handle_request_error(
+                 "Failed to read base64 image input.",
+@@ -49,4 +66,7 @@ async def get_image(url: str) -> Image:
+ 
+                     raise HTTPException(400, error_message)
+ 
+-    return Image.open(io.BytesIO(bytes_image))
++    try:
++        return Image.open(io.BytesIO(bytes_image))
++    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
++        raise _bad_image() from exc
 diff --git a/common/model.py b/common/model.py
 index 3609807..5703800 100644
 --- a/common/model.py
@@ -2901,7 +3245,7 @@ index 0000000..52ad6fc
 +
 +    return None
 diff --git a/endpoints/core/router.py b/endpoints/core/router.py
-index 5127e3e..c75a9b0 100644
+index 5127e3e..74ef2ba 100644
 --- a/endpoints/core/router.py
 +++ b/endpoints/core/router.py
 @@ -1,9 +1,13 @@
@@ -2920,7 +3264,15 @@ index 5127e3e..c75a9b0 100644
  from fastapi.responses import JSONResponse
  from ruamel.yaml import YAML
  from ruamel.yaml.error import YAMLError
-@@ -28,7 +32,14 @@ from common.metrics import MetricsManager
+@@ -11,6 +15,7 @@ from sse_starlette import EventSourceResponse
+ 
+ from common import model, sampling
+ from common.auth import check_admin_key, check_api_key, get_key_permission
++from common.concurrency import finish_before_cancel, model_load_lock
+ from common.downloader import hf_repo_download
+ from common.model import check_embeddings_container, check_model_container
+ from common.networking import (
+@@ -28,7 +33,14 @@ from common.metrics import MetricsManager
  from endpoints.OAI.utils.chat_completion import format_messages_with_template
  from endpoints.core.types.auth import AuthPermissionResponse
  from endpoints.core.types.download import DownloadRequest, DownloadResponse
@@ -2936,7 +3288,7 @@ index 5127e3e..c75a9b0 100644
  from endpoints.core.types.model import (
      EmbeddingModelLoadRequest,
      LoadOptionsParseRequest,
-@@ -61,7 +72,11 @@ from endpoints.core.types.token import (
+@@ -61,7 +73,11 @@ from endpoints.core.types.token import (
      TokenEncodeRequest,
      TokenEncodeResponse,
  )
@@ -2949,7 +3301,7 @@ index 5127e3e..c75a9b0 100644
  from endpoints.core.utils.model import (
      get_current_model,
      get_current_model_list,
-@@ -377,9 +392,13 @@ async def server_status(request: Request) -> StatusResponse:
+@@ -377,9 +393,13 @@ async def server_status(request: Request) -> StatusResponse:
      snapshot = status_display.snapshot()
      snapshot["job_text"] = job_text_enabled()
      container = model.container
@@ -2966,7 +3318,7 @@ index 5127e3e..c75a9b0 100644
      info = package_version_info("exllamav3")
      snapshot["backend"] = {"name": "exllamav3", **info} if info else None
      if get_key_permission(request) != "admin":
-@@ -444,6 +463,178 @@ async def unload_model():
+@@ -444,6 +464,174 @@ async def unload_model():
      await model.unload_model(skip_wait=True)
  
  
@@ -3014,8 +3366,9 @@ index 5127e3e..c75a9b0 100644
 +    min_keep = req.min_keep if req is not None else 16
 +    t0 = time.perf_counter()
 +    before = _cuda_vram_snapshot()
-+    await c.load_lock.acquire()
-+    try:
++    async with model_load_lock(c):
++        if c is not model.container or getattr(c, "model", None) is not exl_model:
++            raise HTTPException(409, "The model changed while waiting for VRAM access.")
 +        pause_cm = c.pause_generator_idle() if hasattr(c, "pause_generator_idle") else contextlib.nullcontext()
 +        async with pause_cm:
 +            await c.wait_for_jobs()
@@ -3027,22 +3380,20 @@ index 5127e3e..c75a9b0 100644
 +                    gen = getattr(getattr(c, "generator", None), "generator", None) or getattr(c, "generator", None)
 +                    if gen is not None and hasattr(gen, "_sync_decode_boost_state"):
 +                        gen._sync_decode_boost_state()
++                # BOOST-only yields create no base loan for reclaim_vram().
++                c._manual_vram_lent = any(getattr(m, "_lent_state", None) for m in exl_model)
 +                return freed_b
-+            if hasattr(c, "run_generator_locked"):
-+                freed = await c.run_generator_locked(_do_lend)
-+            else:
-+                freed = await asyncio.to_thread(_do_lend)
-+            if freed > 0:
-+                c._manual_vram_lent = True
-+    finally:
-+        c.load_lock.release()
-+        async with c.load_condition:
-+            c.load_condition.notify_all()
++
++            run = getattr(c, "run_generator_locked", asyncio.to_thread)
++            freed = await finish_before_cancel(run(_do_lend))
 +    after = _cuda_vram_snapshot()
 +    lent_layers = sum(1 for m in exl_model if getattr(m, "_lent_state", None))
 +    return {
 +        "freed_bytes": int(freed),
 +        "freed_mb": round(freed / (1024 * 1024), 1),
++        "requested_mb": mb,
++        "target_met": freed >= mb * 1024 * 1024,
++        "boost_only": bool(freed and not lent_layers),
 +        "os_free_before_mb": before["os_free_mb"],
 +        "os_free_after_mb": after["os_free_mb"],
 +        "os_real_gain_mb": round(after["os_free_mb"] - before["os_free_mb"], 1),
@@ -3069,8 +3420,9 @@ index 5127e3e..c75a9b0 100644
 +        raise HTTPException(400, "Loaded backend does not support reclaim_vram.")
 +    t0 = time.perf_counter()
 +    before = _cuda_vram_snapshot()
-+    await c.load_lock.acquire()
-+    try:
++    async with model_load_lock(c):
++        if c is not model.container or getattr(c, "model", None) is not exl_model:
++            raise HTTPException(409, "The model changed while waiting for VRAM access.")
 +        pause_cm = c.pause_generator_idle() if hasattr(c, "pause_generator_idle") else contextlib.nullcontext()
 +        async with pause_cm:
 +            await c.wait_for_jobs()
@@ -3082,16 +3434,11 @@ index 5127e3e..c75a9b0 100644
 +                    gen = getattr(getattr(c, "generator", None), "generator", None) or getattr(c, "generator", None)
 +                    if gen is not None and hasattr(gen, "_sync_decode_boost_state"):
 +                        gen._sync_decode_boost_state()
++                c._manual_vram_lent = any(getattr(m, "_lent_state", None) for m in exl_model)
 +                return restored_b
-+            if hasattr(c, "run_generator_locked"):
-+                restored = await c.run_generator_locked(_do_reclaim)
-+            else:
-+                restored = await asyncio.to_thread(_do_reclaim)
-+            c._manual_vram_lent = False
-+    finally:
-+        c.load_lock.release()
-+        async with c.load_condition:
-+            c.load_condition.notify_all()
++
++            run = getattr(c, "run_generator_locked", asyncio.to_thread)
++            restored = await finish_before_cancel(run(_do_reclaim))
 +    after = _cuda_vram_snapshot()
 +    lent_layers = sum(1 for m in exl_model if getattr(m, "_lent_state", None))
 +    return {
@@ -3112,6 +3459,7 @@ index 5127e3e..c75a9b0 100644
 +)
 +@router.get(
 +    "/v1/model/vram_status",
++    operation_id="legacy_vram_status",
 +    dependencies=[Depends(check_model_container)],
 +)
 +async def vram_status_endpoint():
@@ -3145,7 +3493,7 @@ index 5127e3e..c75a9b0 100644
  @router.post("/v1/download", dependencies=[Depends(check_admin_key)])
  async def download_model(request: Request, data: DownloadRequest) -> DownloadResponse:
      """Downloads a model from HuggingFace."""
-@@ -533,10 +724,96 @@ async def load_lora(data: LoraLoadRequest) -> LoraLoadResponse:
+@@ -533,10 +721,96 @@ async def load_lora(data: LoraLoadRequest) -> LoraLoadResponse:
      "/v1/lora/unload",
      dependencies=[Depends(check_admin_key), Depends(check_model_container)],
  )
@@ -4220,6 +4568,128 @@ index b904ec9..6b90555 100644
          except RuntimeError as exc:
              raise SystemExit(str(exc)) from None
  
+diff --git a/tests/test_disk_cache_config.py b/tests/test_disk_cache_config.py
+index 8187766..fcf76c7 100644
+--- a/tests/test_disk_cache_config.py
++++ b/tests/test_disk_cache_config.py
+@@ -51,11 +51,13 @@ def test_write_interval_cannot_be_negative():
+         memory(disk_cache_write_interval=-1)
+ 
+ 
+-def test_expands_user_home(monkeypatch):
++def test_expands_user_home(monkeypatch, tmp_path):
+     monkeypatch.setattr(exl3_model, "engine_supports_disk_cache", lambda: True)
+-    monkeypatch.setenv("HOME", "/home/someone")
++    # pathlib uses USERPROFILE on Windows, HOME on POSIX.
++    monkeypatch.setenv("USERPROFILE", str(tmp_path))
++    monkeypatch.setenv("HOME", str(tmp_path))
+     cfg = memory(sysmem_kv_cache=1024, disk_cache_dir="~/kvcache")
+-    assert exl3_model.disk_cache_kwargs(cfg)["disk_cache_dir"] == "/home/someone/kvcache"
++    assert exl3_model.disk_cache_kwargs(cfg)["disk_cache_dir"] == str(tmp_path / "kvcache")
+ 
+ 
+ def test_needs_sysmem_tier(monkeypatch, caplog):
+diff --git a/tests/test_exl3_model_lifecycle.py b/tests/test_exl3_model_lifecycle.py
+new file mode 100644
+index 0000000..9de774b
+--- /dev/null
++++ b/tests/test_exl3_model_lifecycle.py
+@@ -0,0 +1,95 @@
++"""Model-lock ownership and cancellation barriers. No model weights or CUDA calls."""
++import asyncio
++import threading
++from pathlib import Path
++from unittest.mock import AsyncMock
++
++import pytest
++
++from backends.exllamav3.model import ExllamaV3Container
++from common.concurrency import finish_before_cancel
++
++
++def container():
++    c = ExllamaV3Container.__new__(ExllamaV3Container)
++    c.loaded = True
++    c.use_tp = False
++    c.disk_cache_kwargs = {}
++    c.load_lock = asyncio.Lock()
++    c.load_condition = asyncio.Condition()
++    c.active_job_ids = {}
++    return c
++
++
++@pytest.mark.parametrize("action", ["lora", "load", "recreate", "unload", "unload_lora", "stream"])
++def test_cancelled_waiter_does_not_release_owner_or_mask_cancellation(action):
++    async def run():
++        c = container()
++        async with c.load_lock:
++            op = {
++                "lora": lambda: c.load_loras(Path("."), loras=[]),
++                "load": lambda: anext(c.load_gen()),
++                "recreate": c.create_generator,
++                "unload": c.unload,
++                "unload_lora": lambda: c.unload(loras_only=True),
++                "stream": lambda: anext(c.stream_generate("blocked", "", None)),
++            }[action]()
++            task = asyncio.create_task(op)
++            await asyncio.sleep(0)
++            assert not task.done()
++            task.cancel()
++            with pytest.raises(asyncio.CancelledError):
++                await task
++            assert c.load_lock.locked()
++            assert not c.active_job_ids
++
++    asyncio.run(run())
++
++
++def test_cancelled_swap_finishes_invalidating_cache_under_lock():
++    async def run():
++        c = container()
++        c.generator = None
++        c.loras = []
++        started, proceed = asyncio.Event(), asyncio.Event()
++        c.create_generator = AsyncMock()
++
++        async def attach(directory, loras):
++            started.set()
++            await proceed.wait()
++            assert c.load_lock.locked()
++            return ["test"], []
++
++        c._attach_loras = attach
++        task = asyncio.create_task(c.load_loras(Path("."), loras=[{"name": "test"}]))
++        await asyncio.wait_for(started.wait(), 2)
++        task.cancel()
++        await asyncio.sleep(0)
++        assert c.load_lock.locked() and not task.done()
++        proceed.set()
++        with pytest.raises(asyncio.CancelledError):
++            await asyncio.wait_for(task, 2)
++        c.create_generator.assert_awaited_once_with(lock_held=True)
++        assert not c.load_lock.locked()
++
++    asyncio.run(run())
++
++
++def test_worker_error_during_cancellation_is_not_lost():
++    async def run():
++        entered, resume = threading.Event(), threading.Event()
++
++        def work():
++            entered.set()
++            assert resume.wait(3)
++            raise RuntimeError("loader failed")
++
++        task = asyncio.create_task(finish_before_cancel(asyncio.to_thread(work)))
++        assert await asyncio.to_thread(entered.wait, 2)
++        task.cancel()
++        await asyncio.sleep(0)
++        resume.set()
++        with pytest.raises(RuntimeError, match="loader failed"):
++            await task
++
++    asyncio.run(run())
 diff --git a/tests/test_f3_system_page_align.py b/tests/test_f3_system_page_align.py
 new file mode 100644
 index 0000000..7a316b7
@@ -4747,6 +5217,39 @@ index 0000000..9542c2c
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/tests/test_inline_model_identity.py b/tests/test_inline_model_identity.py
+index 15b41a2..9520f7a 100644
+--- a/tests/test_inline_model_identity.py
++++ b/tests/test_inline_model_identity.py
+@@ -64,10 +64,19 @@ class SymlinkAliasTests(unittest.TestCase):
+         import tempfile
+ 
+         self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
+         root = pathlib.Path(self.tmp.name)
+         self.real = root / "ArtusDev_Qwen3-Coder-30B-EXL3"
+         self.real.mkdir()
+-        (root / "coder").symlink_to(self.real, target_is_directory=True)
++        try:
++            (root / "coder").symlink_to(self.real, target_is_directory=True)
++        except OSError as exc:
++            if getattr(exc, "winerror", None) != 1314:
++                raise
++            # A local directory junction exercises the same path resolution
++            # without requiring Windows' privileged symlink creation right.
++            import _winapi
++            _winapi.CreateJunction(str(self.real), str(root / "coder"))
+         (root / "other").mkdir()
+ 
+         self.original_container = model.container
+@@ -78,7 +87,6 @@ class SymlinkAliasTests(unittest.TestCase):
+     def tearDown(self):
+         model.container = self.original_container
+         config.model.model_dir = self.original_model_dir
+-        self.tmp.cleanup()
+ 
+     def test_symlink_alias_is_the_loaded_model(self):
+         self.assertTrue(_is_loaded_model("coder"))
 diff --git a/tests/test_lora.py b/tests/test_lora.py
 new file mode 100644
 index 0000000..6aaab39
@@ -5353,6 +5856,36 @@ index 0000000..6aaab39
 +        json=[{"id": 99, "scale": 1.0}],
 +    )
 +    assert bad.status_code == 400
+diff --git a/tests/test_port_probe.py b/tests/test_port_probe.py
+index 9683021..0e4141f 100644
+--- a/tests/test_port_probe.py
++++ b/tests/test_port_probe.py
+@@ -30,6 +30,10 @@ def test_listener_on_the_same_address_is_reported(free_port):
+ 
+ def test_wildcard_listener_blocks_a_specific_bind(free_port):
+     with socket.socket() as taken:
++        # Windows otherwise permits an interface-specific bind over a
++        # wildcard listener. Make the test's blocking precondition explicit.
++        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
++            taken.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+         taken.bind(("0.0.0.0", free_port))
+         taken.listen()
+         assert port_bind_error("127.0.0.1", free_port) is not None
+@@ -62,7 +66,13 @@ def test_listener_on_another_interface_does_not_block():
+             pytest.skip(f"cannot bind {other}: {ex}")
+ 
+ 
+-def test_unresolvable_host_is_reported():
++def test_unresolvable_host_is_reported(monkeypatch):
++    # Local DNS proxies can synthesize an address even for .invalid.
++    def unresolved(host, *args, **kwargs):
++        assert host == "no.such.host.invalid"
++        raise socket.gaierror(socket.EAI_NONAME, "unknown host")
++
++    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
+     error = port_bind_error("no.such.host.invalid", 5000)
+     assert error is not None and "not a usable address" in error
+ 
 diff --git a/tests/test_stream_parser.py b/tests/test_stream_parser.py
 index abbe5f7..fb9f0f4 100644
 --- a/tests/test_stream_parser.py
@@ -5866,10 +6399,10 @@ index 0130b4f..d3f16d8 100644
      def test_draft_and_cache_fields_serialize_under_their_openai_style_names(self):
 diff --git a/tests/test_vision_batch_and_stable_id.py b/tests/test_vision_batch_and_stable_id.py
 new file mode 100644
-index 0000000..68ef13c
+index 0000000..56b37f4
 --- /dev/null
 +++ b/tests/test_vision_batch_and_stable_id.py
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,691 @@
 +import asyncio
 +import os
 +import unittest
@@ -5962,6 +6495,107 @@ index 0000000..68ef13c
 +    def tearDown(self):
 +        vision_mod.clear_image_embedding_cache()
 +        vision_mod.image_embedding_cache.configure(vision_mod.DEFAULT_CACHE_MB)
++
++    def test_data_urls_are_not_kept_alive_by_embedding_or_stable_index_caches(self):
++        import gc
++        import weakref
++
++        class DataURL(str):
++            pass
++
++        cache = vision_mod.ImageEmbeddingCache(1)
++        url = DataURL("data:image/png;base64," + "A" * 262144)
++        url_ref = weakref.ref(url)
++        key = vision_mod.image_key(url)
++        vision = _FakeVisionModel()
++        first = vision.get_image_embeddings(image="fixed")
++        cache.stabilize_index(key, url, first)
++        self.assertTrue(cache.put(key, url, first))
++        self.assertIs(cache.get(key, str(url)), first)
++        self.assertIsNone(cache.get(key, url + "different"))
++        del url
++        gc.collect()
++        self.assertTrue(url_ref() is None, "image caches retained a data URL")
++        cache.configure(0)
++        again = vision.get_image_embeddings(image="fixed")
++        cache.stabilize_index(key, "data:image/png;base64," + "A" * 262144, again)
++        self.assertEqual(again.first_index, first.first_index)
++        other = vision.get_image_embeddings(image="fixed")
++        cache.stabilize_index(key, "data:image/png;base64,other", other)
++        self.assertNotEqual(other.first_index, first.first_index)
++
++    def test_batch_releases_decoded_pixels_before_next_encode(self):
++        from PIL import Image
++
++        images = [Image.new("RGB", (128, 64)) for _ in range(3)]
++        container = _FakeContainer(lazy=False)
++        encode = container.vision_model.get_image_embeddings
++        previous = []
++
++        def check(**kwargs):
++            image = kwargs["image"]
++            image.getpixel((0, 0))
++            if previous:
++                with self.assertRaises(ValueError):
++                    previous[-1].getpixel((0, 0))
++            previous.append(image)
++            return encode(image=str(len(previous)))
++
++        container.vision_model.get_image_embeddings = check
++        with patch.object(vision_mod, "get_image", new=AsyncMock(side_effect=images)), \
++             patch.object(vision_mod.torch.cuda, "is_available", return_value=False):
++            asyncio.run(vision_mod.get_image_embeddings_batch_exl3(container, ["a", "b", "c"]))
++        self.assertEqual(len(previous), 3)
++        with self.assertRaises(ValueError):
++            images[-1].getpixel((0, 0))
++
++    def test_batch_closes_every_source_on_fetch_or_model_failure(self):
++        from PIL import Image
++
++        for fail_fetch in (True, False):
++            with self.subTest(fetch=fail_fetch):
++                images = [Image.new("RGB", (128, 64)) for _ in range(2)]
++                container = _FakeContainer(lazy=True, fail_on_call=1)
++                responses = images + [RuntimeError("fetch failed")] if fail_fetch else images
++                with patch.object(vision_mod, "get_image", new=AsyncMock(side_effect=responses)), \
++                     patch.object(vision_mod.torch.cuda, "is_available", return_value=False):
++                    with self.assertRaisesRegex(RuntimeError, "fetch failed" if fail_fetch else "simulated vision"):
++                        asyncio.run(vision_mod.get_image_embeddings_batch_exl3(
++                            container, ["a", "b", "c"] if fail_fetch else ["a", "b"]
++                        ))
++                for image in images:
++                    with self.assertRaises(ValueError):
++                        image.getpixel((0, 0))
++                self.assertFalse(container.load_lock.locked())
++                self.assertFalse(container._vision_loaded)
++
++    def test_invalid_image_header_base64_and_truncated_pixels_are_client_errors(self):
++        import base64
++        import io
++        from fastapi import HTTPException
++        from PIL import Image
++
++        payload = io.BytesIO()
++        Image.new("RGB", (128, 64), "cyan").save(payload, format="PNG")
++        raw = payload.getvalue()
++        prefix = "data:image/png;base64,"
++        cut = raw[:raw.index(b"IDAT") + 6]
++        valid_url = prefix + base64.b64encode(raw).decode()
++        for data in ["A", "ZmFrZQ==", base64.b64encode(cut).decode()]:
++            with self.subTest(length=len(data)):
++                container = _FakeContainer(lazy=True)
++                with patch.object(vision_mod.torch.cuda, "is_available", return_value=False):
++                    with self.assertRaises(HTTPException) as raised:
++                        asyncio.run(vision_mod.get_image_embeddings_batch_exl3(container, [prefix + data]))
++                    self.assertEqual(raised.exception.status_code, 400)
++                    self.assertNotIn("base64,", str(raised.exception.detail))
++                    self.assertFalse(container.load_lock.locked())
++                    self.assertFalse(container._vision_loaded)
++                    self.assertEqual(container.vision_model.encode_calls, 0)
++                    self.assertEqual(len(vision_mod.image_embedding_cache), 0)
++                    ok = asyncio.run(vision_mod.get_image_embeddings_batch_exl3(container, [valid_url]))
++                    self.assertEqual(len(ok), 1)
++                    vision_mod.clear_image_embedding_cache()
 +
 +    def test_batch_shares_single_lazy_load_and_micro_lend(self):
 +        container = _FakeContainer(lazy=True)
@@ -6369,5 +7003,152 @@ index 0000000..68ef13c
 +        asyncio.run(_run())
 +
 +
++    def test_concurrent_lazy_requests_serialize_even_with_no_vram_pressure(self):
++        """Second miss must not use a loaded tower while the first call is encoding."""
++        import threading
++
++        async def run():
++            c = _FakeContainer()
++            first = threading.Event()
++            release = threading.Event()
++            second = threading.Event()
++            encode = c.vision_model.get_image_embeddings
++
++            def blocking_encode(**kwargs):
++                if kwargs["image"] == "first":
++                    first.set()
++                    self.assertTrue(release.wait(5))
++                else:
++                    second.set()
++                return encode(**kwargs)
++
++            c.vision_model.get_image_embeddings = blocking_encode
++            with patch.object(vision_mod, "get_image", new=AsyncMock(side_effect=lambda url: url)), \
++                 patch.dict(os.environ, {"EXL3_VISION_ELASTIC_MIN_FREE_MB": "0",
++                                         "EXL3_VISION_LAZY_UNLOAD": "1"}):
++                a = asyncio.create_task(vision_mod.get_image_embedding_exl3(c, "first"))
++                self.assertTrue(await asyncio.to_thread(first.wait, 3))
++                self.assertTrue(c._vision_loaded)
++                b = asyncio.create_task(vision_mod.get_image_embedding_exl3(c, "second"))
++                try:
++                    await asyncio.sleep(0)
++                    self.assertFalse(second.is_set())
++                    self.assertTrue(c.load_lock.locked())
++                finally:
++                    release.set()
++                    await asyncio.gather(a, b)
++                self.assertTrue(second.is_set())
++                self.assertEqual((c.load_calls, c.unload_calls), (2, 2))
++                self.assertFalse(c.load_lock.locked())
++
++        asyncio.run(run())
++
++    def test_cancelled_vision_joins_each_worker_before_unlock(self):
++        import threading
++
++        async def run(stage):
++            c = _FakeContainer()
++            entered, release = threading.Event(), threading.Event()
++            owner, method = {
++                "lend": (c.model, "lend_vram"),
++                "load": (c, "ensure_vision_loaded_sync"),
++                "encode": (c.vision_model, "get_image_embeddings"),
++                "unload": (c, "unload_vision_lazy_sync"),
++                "reclaim": (c.model, "reclaim_vram"),
++            }[stage]
++            original = getattr(owner, method)
++
++            def work(*args, **kwargs):
++                entered.set()
++                self.assertTrue(release.wait(5))
++                return original(*args, **kwargs)
++
++            setattr(owner, method, work)
++            with patch.object(vision_mod, "get_image", new=AsyncMock(return_value=stage)), \
++                 patch.object(vision_mod, "_should_micro_lend_vision", return_value=(True, 960)), \
++                 patch.object(vision_mod.torch.cuda, "empty_cache"), \
++                 patch.dict(os.environ, {"EXL3_VISION_LAZY_UNLOAD": "1"}):
++                task = asyncio.create_task(vision_mod.get_image_embedding_exl3(c, stage))
++                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
++                try:
++                    for _ in range(2):
++                        task.cancel()
++                        await asyncio.sleep(0)
++                    self.assertFalse(task.done())
++                    self.assertTrue(c.load_lock.locked())
++                    if stage == "encode":
++                        self.assertEqual((c.unload_calls, c.model.reclaim_calls), (0, 0))
++                finally:
++                    release.set()
++                    with self.assertRaises(asyncio.CancelledError):
++                        await asyncio.wait_for(task, 3)
++                self.assertFalse(c.load_lock.locked())
++                self.assertFalse(c._vision_loaded)
++                self.assertEqual(c.load_calls, c.unload_calls)
++                self.assertEqual((c.model.lend_calls, c.model.reclaim_calls), (1, 1))
++
++        for stage in ("lend", "load", "encode", "unload", "reclaim"):
++            with self.subTest(stage=stage):
++                asyncio.run(run(stage))
++
++
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/tests/test_vision_load_rollback.py b/tests/test_vision_load_rollback.py
+new file mode 100644
+index 0000000..88c64a7
+--- /dev/null
++++ b/tests/test_vision_load_rollback.py
+@@ -0,0 +1,52 @@
++"""Real loader lifecycle using fake, partially loaded vision modules."""
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++from backends.exllamav3.model import ExllamaV3Container
++
++
++@pytest.mark.parametrize("failure,attempts", [("oom", 2), ("transient", 2), ("weights", 1)])
++def test_lazy_vision_load_rolls_back_partial_modules(failure, attempts, monkeypatch):
++    container = ExllamaV3Container.__new__(ExllamaV3Container)
++    container.use_vision = True
++    container._vision_loaded = False
++    container._vision_lazy = True
++    container.gpu_split = None
++    container.autosplit_reserve = [0.1]
++    stc = SimpleNamespace(handles={"a": 1, "b": 1}, release_file=Mock())
++    container.config = SimpleNamespace(stc=stc)
++    partial = []
++    operations = []
++
++    def load(**kwargs):
++        assert not partial
++        partial.append(1)
++        operations.append("load")
++        yield 0, 2
++        if failure == "weights":
++            raise ValueError("malformed weights")
++        if failure != "transient" or operations.count("load") == 1:
++            raise RuntimeError("Insufficient VRAM in split for model and cache")
++        yield 2, 2
++
++    def unload():
++        operations.append("unload")
++        partial.clear()
++
++    container.vision_model = SimpleNamespace(load_gen=load, unload=unload)
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++    if failure == "transient":
++        container.ensure_vision_loaded_sync()
++        assert container._vision_loaded
++        container.unload_vision_lazy_sync()
++    else:
++        error = ValueError if failure == "weights" else RuntimeError
++        with pytest.raises(error, match="malformed weights|Insufficient VRAM"):
++            container.ensure_vision_loaded_sync()
++    assert not partial
++    assert operations == ["load", "unload"] * attempts
++    assert not container._vision_loaded
++    assert stc.release_file.call_count == 2 * attempts
