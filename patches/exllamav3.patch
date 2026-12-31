@@ -28428,14 +28428,15 @@ index 6c151b41..cd3c3422 100644
  
  // Batch front end: the caller describes a whole deferred pass as one int64 tensor, one row per
 diff --git a/exllamav3/generator/async_generator.py b/exllamav3/generator/async_generator.py
-index 47223e22..5b49c78b 100644
+index 47223e22..b8ed0a34 100644
 --- a/exllamav3/generator/async_generator.py
 +++ b/exllamav3/generator/async_generator.py
-@@ -2,12 +2,38 @@ from __future__ import annotations
+@@ -2,12 +2,39 @@ from __future__ import annotations
  from .generator import Generator
  from .job import Job
  import asyncio
 +import concurrent.futures
++import contextlib
 +import os
 +import threading
  import torch
@@ -28470,7 +28471,7 @@ index 47223e22..5b49c78b 100644
  class AsyncGenerator:
      """
      Async wrapper for dynamic generator. See definition of Generator.
-@@ -16,10 +42,151 @@ class AsyncGenerator:
+@@ -16,10 +43,214 @@ class AsyncGenerator:
          self.generator = Generator(*args, **kwargs)
          self.jobs = {}
          self.error = None
@@ -28481,6 +28482,7 @@ index 47223e22..5b49c78b 100644
 +        self._pending_enqueues = []
 +        self._pending_cancels = []
 +        self._pending_muts = []
++        self._idle_pause_count = 0
 +        self._loop = None
 +        self._executor = None
 +        self._async_mode = _parse_async_thread_mode()
@@ -28612,9 +28614,71 @@ index 47223e22..5b49c78b 100644
 +
 +    def _step_idle_work(self):
 +        with self._gen_lock:
-+            if self._has_pending() or self.generator.num_remaining_jobs():
++            if self._idle_pause_count > 0 or self._has_pending() or self.generator.num_remaining_jobs():
 +                return
 +            self.generator.idle_work()
++
++    def run_locked(self, fn, *args, **kwargs):
++        """
++        Execute `fn(*args, **kwargs)` while holding `_gen_lock` so external model/VRAM
++        operations (e.g. `lend_vram`, `reclaim_vram`, LoRA hot-swap) never race with
++        `iterate()`, `idle_work()`, or background worker cleanup.
++        """
++        with self._gen_lock:
++            return fn(*args, **kwargs)
++
++    async def arun_locked(self, fn, *args, **kwargs):
++        """
++        Run `fn(*args, **kwargs)` off the event loop while holding `_gen_lock`.
++        Uses the dedicated `exl3-gen` worker thread when active so CUDA context and
++        generator operations stay strictly serialized on the same device thread.
++        """
++        if self._executor is not None:
++            loop = asyncio.get_running_loop()
++            return await loop.run_in_executor(self._executor, lambda: self.run_locked(fn, *args, **kwargs))
++        return await asyncio.to_thread(self.run_locked, fn, *args, **kwargs)
++
++    async def wait_until_idle(self):
++        """
++        Wait until no active jobs, queued cancellations/enqueues, or in-flight generator
++        steps remain. Prevents callers from mutating VRAM/weights while a recently
++        cancelled prefill chunk or `_pending_cancels` cleanup is still running on `exl3-gen`.
++        """
++        while not self._closed and self.error is None:
++            if not self.jobs and not self._has_pending() and not self.generator.num_remaining_jobs():
++                break
++            if self._has_pending():
++                asyncio.create_task(self._notify_condition())
++            await asyncio.sleep(0.005)
++        if self._closed or self.error is not None:
++            return
++        def _drain_and_quiesce():
++            with self._gen_lock:
++                if self._has_pending():
++                    self._drain_pending_locked(from_worker = self._executor is not None)
++        if self._executor is not None:
++            loop = asyncio.get_running_loop()
++            await loop.run_in_executor(self._executor, _drain_and_quiesce)
++        else:
++            await asyncio.to_thread(_drain_and_quiesce)
++
++    @contextlib.asynccontextmanager
++    async def pause_idle(self):
++        """
++        Temporarily suspend background `idle_work()` (disk flushes and `idle_rebalance_promote`)
++        and wait for any in-flight step to finish before yielding. Safe to nest; does not hold
++        `self.condition` while waiting for `_gen_lock`.
++        """
++        self._idle_pause_count += 1
++        try:
++            if not self._closed and self.error is None:
++                await self.arun_locked(lambda: None)
++            yield
++        finally:
++            self._idle_pause_count = max(0, self._idle_pause_count - 1)
++            if self._idle_pause_count == 0 and not self._closed and self.error is None:
++                if self.generator.has_idle_work():
++                    asyncio.create_task(self._notify_condition())
 +
      async def _run_iteration(self):
 +        loop = asyncio.get_running_loop()
@@ -28622,28 +28686,29 @@ index 47223e22..5b49c78b 100644
          try:
              while True:
                  # Sleep while there is no async work registered. The condition releases its lock while waiting and
-@@ -28,14 +195,17 @@ class AsyncGenerator:
+@@ -28,14 +259,17 @@ class AsyncGenerator:
                      # Wake when the first job arrives or when close() has cancelled the iteration task.
                      # While idle, continue the disk flush in steps (Generator.idle_work). Each step is short, so a
                      # new job waits for at most one step
 -                    while not (len(self.jobs) > 0 or self.iteration_task.cancelled()):
+-                        if self.generator.has_idle_work():
 +                    while not (len(self.jobs) > 0 or self._has_pending() or self.iteration_task.cancelled()):
-                         if self.generator.has_idle_work():
++                        if self._idle_pause_count == 0 and self.generator.has_idle_work():
                              try:
                                  await asyncio.wait_for(self.condition.wait(), timeout = 0.25)
                              except asyncio.TimeoutError:
                                  pass
 -                            if not self.jobs:
 -                                self.generator.idle_work()
-+                            if not self.jobs and not self._has_pending():
++                            if self._idle_pause_count == 0 and not self.jobs and not self._has_pending():
 +                                if self._executor is not None:
 +                                    await loop.run_in_executor(self._executor, self._step_idle_work)
 +                                else:
-+                                    self.generator.idle_work()
++                                    self._step_idle_work()
                          else:
                              await self.condition.wait()
  
-@@ -44,12 +214,22 @@ class AsyncGenerator:
+@@ -44,12 +278,20 @@ class AsyncGenerator:
                  # Delivery must never block: this single task serves every job, so waiting on one stalled
                  # consumer (e.g. a disconnected client that stopped draining its queue) would wedge the whole
                  # generator (issue #227).
@@ -28651,10 +28716,8 @@ index 47223e22..5b49c78b 100644
 -                self.deliver_results(results)
 +                if self._should_offload_iterate():
 +                    results = await loop.run_in_executor(self._executor, self._step_iterate, True)
-+                elif self._executor is not None:
-+                    results = self._step_iterate(False)
 +                else:
-+                    results = self.generator.iterate()
++                    results = self._step_iterate(False)
 +                if results:
 +                    self.deliver_results(results)
  
@@ -28669,7 +28732,7 @@ index 47223e22..5b49c78b 100644
  
          except asyncio.CancelledError:
              # Silently return on cancel
-@@ -64,9 +244,10 @@ class AsyncGenerator:
+@@ -64,9 +306,10 @@ class AsyncGenerator:
              disk = getattr(self.generator, "disk_page_cache", None)
              if disk is not None:
                  disk.abort()
@@ -28681,7 +28744,7 @@ index 47223e22..5b49c78b 100644
  
      def deliver_results(self, results):
          """
-@@ -93,6 +274,9 @@ class AsyncGenerator:
+@@ -93,6 +336,9 @@ class AsyncGenerator:
                  del self.jobs[job]
  
      def enqueue(self, job: AsyncJob):
@@ -28691,7 +28754,7 @@ index 47223e22..5b49c78b 100644
          # The iteration task died on a generator exception; surface it to the new job's consumer immediately
          if self.error is not None:
              job.put_result(self.error)
-@@ -102,13 +286,28 @@ class AsyncGenerator:
+@@ -102,13 +348,28 @@ class AsyncGenerator:
          # land in. The sync generator still owns scheduling and serial assignment.
          assert job.job not in self.jobs
          self.jobs[job.job] = job
@@ -28727,7 +28790,7 @@ index 47223e22..5b49c78b 100644
  
          # Condition.notify_all() must run while holding the condition lock, so schedule a tiny coroutine instead of
          # trying to notify directly from this synchronous method.
-@@ -119,6 +318,7 @@ class AsyncGenerator:
+@@ -119,6 +380,7 @@ class AsyncGenerator:
              self.condition.notify_all()
  
      async def close(self):
@@ -28735,7 +28798,7 @@ index 47223e22..5b49c78b 100644
          self.iteration_task.cancel()
  
          # Force a re-check of the condition to unlock the loop
-@@ -129,13 +329,22 @@ class AsyncGenerator:
+@@ -129,13 +391,22 @@ class AsyncGenerator:
              pass
  
          # Wake any consumers still parked on job queues; no more results will be produced
@@ -28760,7 +28823,7 @@ index 47223e22..5b49c78b 100644
  
      async def cancel(self, job: AsyncJob):
          # Remove the underlying Job from the synchronous generator first so no new tokens are produced, then drop
-@@ -148,7 +357,22 @@ class AsyncGenerator:
+@@ -148,7 +419,23 @@ class AsyncGenerator:
          # that produces nothing
          try:
              if self.error is None:
@@ -28781,10 +28844,11 @@ index 47223e22..5b49c78b 100644
 +                else:
 +                    with self._pending_lock:
 +                        self._pending_cancels.append(job.job)
++                    asyncio.create_task(self._notify_condition())
          finally:
              if job.job in self.jobs:
                  del self.jobs[job.job]
-@@ -167,8 +391,8 @@ class AsyncJob:
+@@ -167,8 +454,8 @@ class AsyncJob:
          # rate and ends when the job completes or is cancelled, which is the frontend's responsibility on client
          # disconnect.
          self.queue = asyncio.Queue()
@@ -28794,7 +28858,7 @@ index 47223e22..5b49c78b 100644
  
      def put_result(self, result):
          self.queue.put_nowait(result)
-@@ -198,7 +422,7 @@ class AsyncJob:
+@@ -198,7 +485,7 @@ class AsyncJob:
          call from any coroutine on the generator's event loop. Note that tokens already sampled by the
          shared iteration task but still queued for this consumer precede the injection in the stream.
          """
@@ -28803,7 +28867,7 @@ index 47223e22..5b49c78b 100644
  
      def set_sampler(self, sampler):
          """
-@@ -206,22 +430,22 @@ class AsyncJob:
+@@ -206,22 +493,22 @@ class AsyncJob:
          generator's event loop, including the body of an `async for` over this job. Results already queued
          for this consumer were sampled before the change.
          """
@@ -49831,7 +49895,7 @@ index 285e1b28..8ceed03b 100644
              xc = self._xw_cache
              if xc is not None and xc[0] == xw_key:
 diff --git a/exllamav3/modules/linear.py b/exllamav3/modules/linear.py
-index d161d744..3d19a927 100644
+index d161d744..08f9fd2e 100644
 --- a/exllamav3/modules/linear.py
 +++ b/exllamav3/modules/linear.py
 @@ -1,6 +1,8 @@
@@ -49843,7 +49907,7 @@ index d161d744..3d19a927 100644
  import torch
  import numpy as np
  from ..model.config import Config
-@@ -32,6 +34,81 @@ def _mxfp4_dequant(blocks: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+@@ -32,6 +34,98 @@ def _mxfp4_dequant(blocks: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
      return w.view(blocks.shape[0], -1).half()
  
  
@@ -49851,6 +49915,23 @@ index d161d744..3d19a927 100644
 +# decline while an adapter is attached and the modules take the unfused per-linear path (the
 +# reference for the in-graph application, and the A/B for its benchmarks)
 +_lora_graph_enable = os.environ.get("EXL3_LORA_GRAPH", "1") != "0"
++
++_PIN_FALLBACK_WARN_COUNT = 0
++_PIN_FALLBACK_WARN_LIMIT = 4
++
++
++def _pin_fallback_warn_budget() -> bool:
++    global _PIN_FALLBACK_WARN_COUNT
++    _PIN_FALLBACK_WARN_COUNT += 1
++    if _PIN_FALLBACK_WARN_COUNT <= _PIN_FALLBACK_WARN_LIMIT:
++        return True
++    if _PIN_FALLBACK_WARN_COUNT == _PIN_FALLBACK_WARN_LIMIT + 1:
++        print(
++            " !! Additional vision layers failed host page-locking and will remain in VRAM "
++            "(further per-layer warnings suppressed).",
++            flush = True,
++        )
++    return False
 +
 +
 +class _RuntimeLoRAEpoch:
@@ -49925,7 +50006,7 @@ index d161d744..3d19a927 100644
  class Linear(Module):
  
      def __init__(
-@@ -104,6 +181,10 @@ class Linear(Module):
+@@ -104,6 +198,10 @@ class Linear(Module):
          self.qgroup = qgroup or key
          self.lora_a_tensors = {}
          self.lora_b_tensors = {}
@@ -49936,7 +50017,7 @@ index d161d744..3d19a927 100644
          # Optional frequency-selected column subset for drafting (see modules/sparse_head.py); the
          # regular forward never consults it
          self.sparse_head = None
-@@ -554,7 +635,13 @@ class Linear(Module):
+@@ -554,7 +652,13 @@ class Linear(Module):
          suh = opt(".suh", self.device)
          sv = opt(".sv", self.device, no_defer = True)
          svh = opt(".svh", self.device)
@@ -49951,16 +50032,51 @@ index d161d744..3d19a927 100644
          mcg = stc.get_codebook_marker(key + ".mcg", codebook_mcg_mult)
          mul1 = stc.get_codebook_marker(key + ".mul1", codebook_mul1_mult)
          bias = opt(".bias", self.device)
-@@ -626,12 +713,17 @@ class Linear(Module):
+@@ -617,21 +721,45 @@ class Linear(Module):
+             nbytes = t.numel() * t.element_size()
+             # Registered memory belongs to the device current at registration, and the alias must be
+             # on that device. The current device is otherwise whatever the loading thread last used
+-            with torch.cuda.device(device):
+-                inner._pinned_arena = PinnedArena(nbytes, f"Pinned weights of {self.key}", mapped = True, required = True)
+-            p = inner._pinned_arena.tensor[:nbytes].view(t.dtype).view(t.shape)
+-            p.copy_(t)
+-            return p, ext.pinned_cuda_view(p, device.index if device.index is not None else 0)
++            arena = None
++            try:
++                with torch.cuda.device(device):
++                    arena = PinnedArena(nbytes, f"Pinned weights of {self.key}", mapped = True, required = True)
++                p = arena.tensor[:nbytes].view(t.dtype).view(t.shape)
++                p.copy_(t)
++                alias = ext.pinned_cuda_view(p, device.index if device.index is not None else 0)
++            except RuntimeError as e:
++                if arena is not None:
++                    arena.close()
++                if _pin_fallback_warn_budget():
++                    print(
++                        f" !! {e}; keeping weights of {self.key} in VRAM (host page-lock limit reached)",
++                        flush = True,
++                    )
++                return None
++            inner._pinned_arena = arena
++            return p, alias
+ 
          if isinstance(inner, LinearFP16) and inner.swap_device is None and not isinstance(inner, LinearFP16Packed):
-             inner._pinned_store, inner.weight = pin_alias(inner.weight)
+-            inner._pinned_store, inner.weight = pin_alias(inner.weight)
++            res = pin_alias(inner.weight)
++            if res is None:
++                return
++            inner._pinned_store, inner.weight = res
              inner.bc = ext.BC_LinearFP16(inner.weight, inner.bias)
 +            # A fresh C++ handle carries no runtime LoRA; let lora_sync hand it over again
 +            self._lora_graph_src = ()
 +            bump_runtime_lora_epoch()
          elif isinstance(inner, LinearEXL3):
              from ..util.tensor import g_tensor_cache
-             inner._pinned_store, inner.trellis = pin_alias(inner.trellis)
+-            inner._pinned_store, inner.trellis = pin_alias(inner.trellis)
++            res = pin_alias(inner.trellis)
++            if res is None:
++                return
++            inner._pinned_store, inner.trellis = res
              inner.bc = ext.BC_LinearEXL3(
                  inner.trellis, inner.suh, inner.svh, inner.K, inner.bias,
                  inner.mcg, inner.mul1, g_tensor_cache.get(*inner.bsz1_xh_args))
@@ -49969,7 +50085,7 @@ index d161d744..3d19a927 100644
  
      @override
      def unload(self):
-@@ -642,6 +734,9 @@ class Linear(Module):
+@@ -642,6 +770,9 @@ class Linear(Module):
          self.sparse_head = None
          self.lora_a_tensors.clear()
          self.lora_b_tensors.clear()
@@ -49979,7 +50095,7 @@ index d161d744..3d19a927 100644
  
  
      @override
-@@ -812,7 +907,7 @@ class Linear(Module):
+@@ -812,7 +943,7 @@ class Linear(Module):
              if pass_qmaps is None or self.qmap in pass_qmaps:
                  self.capture_H(x, params)
  
@@ -49988,7 +50104,7 @@ index d161d744..3d19a927 100644
              lora_input = x
          else:
              lora_input = None
-@@ -837,15 +932,85 @@ class Linear(Module):
+@@ -837,15 +968,85 @@ class Linear(Module):
          return x
  
  
@@ -65799,10 +65915,10 @@ index 00000000..e6dc1ec4
 +    test_r5_mm_reassign_and_boost_init_margin()
 diff --git a/tests/util/test_gold_miner_s7.py b/tests/util/test_gold_miner_s7.py
 new file mode 100644
-index 00000000..2401137f
+index 00000000..d528e39f
 --- /dev/null
 +++ b/tests/util/test_gold_miner_s7.py
-@@ -0,0 +1,1622 @@
+@@ -0,0 +1,1850 @@
 +"""Wave-8 (Gold Miner S7) Stage 1 regression tests: A-1..A-6 pure-Python upgrades."""
 +from __future__ import annotations
 +
@@ -67421,6 +67537,234 @@ index 00000000..2401137f
 +                    await agen.close()
 +
 +        asyncio.run(_run())
++
++    def test_async_generator_run_locked_and_pause_idle_serialize_idle_work(self):
++        """v0.3.8.2: run_locked / arun_locked / pause_idle must strictly serialize against
++        background idle_work() (idle_rebalance_promote) in both EXL3_ASYNC_THREAD=1 and 0."""
++        import asyncio
++        import threading
++        import time
++        from unittest.mock import patch
++        from exllamav3.generator import async_generator as ag_mod
++
++        for mode in ("1", "0"):
++            state = {
++                "in_idle": False,
++                "in_ext": False,
++                "overlaps": 0,
++                "idle_calls": 0,
++                "idle_during_pause": 0,
++                "paused": False,
++                "lock": threading.Lock(),
++            }
++
++            class _IdleHeavyGen:
++                def __init__(self, *a, **kw):
++                    self.pending_jobs = []
++                    self.active_jobs = []
++                    self._want_idle = True
++
++                def num_remaining_jobs(self):
++                    return 0
++
++                def has_idle_work(self):
++                    return self._want_idle
++
++                def idle_work(self):
++                    with state["lock"]:
++                        if state["in_ext"]:
++                            state["overlaps"] += 1
++                        if state["paused"]:
++                            state["idle_during_pause"] += 1
++                        state["in_idle"] = True
++                        state["idle_calls"] += 1
++                    try:
++                        time.sleep(0.04)
++                    finally:
++                        with state["lock"]:
++                            state["in_idle"] = False
++
++                def close(self):
++                    self._want_idle = False
++
++            async def _run():
++                fake = _IdleHeavyGen()
++                with patch.dict(os.environ, {"EXL3_ASYNC_THREAD": mode}), \
++                     patch.object(ag_mod, "Generator", return_value=fake):
++                    agen = ag_mod.AsyncGenerator()
++                    try:
++                        # Let at least one idle_work tick start (0.25s timer)
++                        deadline = time.perf_counter() + 1.5
++                        while state["idle_calls"] == 0 and time.perf_counter() < deadline:
++                            await asyncio.sleep(0.01)
++                        self.assertGreaterEqual(state["idle_calls"], 1, f"idle_work never ran (mode={mode})")
++
++                        # Hammer run_locked & arun_locked while idle_work is firing
++                        def _ext_op(tag):
++                            with state["lock"]:
++                                if state["in_idle"]:
++                                    state["overlaps"] += 1
++                                state["in_ext"] = True
++                            try:
++                                time.sleep(0.02)
++                                return tag
++                            finally:
++                                with state["lock"]:
++                                    state["in_ext"] = False
++
++                        for k in range(3):
++                            self.assertEqual(await agen.arun_locked(_ext_op, f"a{k}"), f"a{k}")
++                            self.assertEqual(await asyncio.to_thread(agen.run_locked, _ext_op, f"s{k}"), f"s{k}")
++
++                        # Hold pause_idle across > 2 idle intervals (0.6s) and verify zero idle_work fires
++                        async with agen.pause_idle():
++                            with state["lock"]:
++                                state["paused"] = True
++                                before_pause = state["idle_calls"]
++                            await asyncio.sleep(0.6)
++                            self.assertEqual(await agen.arun_locked(_ext_op, "inside_pause"), "inside_pause")
++                            with state["lock"]:
++                                after_pause = state["idle_calls"]
++                                state["paused"] = False
++                            self.assertEqual(after_pause, before_pause, f"idle_work fired during pause_idle (mode={mode})")
++
++                        # After exiting pause_idle, idle_work should resume
++                        before_resume = state["idle_calls"]
++                        deadline = time.perf_counter() + 1.5
++                        while state["idle_calls"] == before_resume and time.perf_counter() < deadline:
++                            await asyncio.sleep(0.01)
++                        self.assertGreater(state["idle_calls"], before_resume, f"idle_work did not resume (mode={mode})")
++                        self.assertEqual(state["overlaps"], 0, f"Detected race overlap (mode={mode})")
++                        self.assertEqual(state["idle_during_pause"], 0, f"idle_work ran while paused (mode={mode})")
++                    finally:
++                        await agen.close()
++
++            asyncio.run(_run())
++
++    def test_async_generator_wait_until_idle_drains_pending_cancel(self):
++        """v0.3.8.2: When cancel() queues into _pending_cancels because the worker is busy in
++        prefill, wait_until_idle() must block until the in-flight chunk finishes and the cancel
++        is drained (preventing lend_vram from freeing VRAM under an active prefill chunk)."""
++        import asyncio
++        import threading
++        import time
++        from unittest.mock import patch
++        from exllamav3.generator import async_generator as ag_mod
++
++        class _BusyPrefillJob:
++            def __init__(self, tag="j"):
++                self.tag = tag
++                self.sequences = []
++            def is_prefill_done(self):
++                return False
++
++        class _BusyPrefillGen:
++            def __init__(self, *a, **kw):
++                self.jobs = []
++                self.pending_jobs = []
++                self.active_jobs = []
++                self.in_prefill = threading.Event()
++                self.prefill_done = threading.Event()
++                self.cancelled_drained = False
++
++            def enqueue(self, j):
++                self.jobs.append(j)
++                self.pending_jobs.append(j)
++
++            def cancel(self, j):
++                if j in self.jobs:
++                    self.jobs.remove(j)
++                if j in self.pending_jobs:
++                    self.pending_jobs.remove(j)
++                if j in self.active_jobs:
++                    self.active_jobs.remove(j)
++                self.cancelled_drained = True
++
++            def num_remaining_jobs(self):
++                return len(self.jobs)
++
++            def has_idle_work(self):
++                return False
++
++            def iterate(self):
++                self.in_prefill.set()
++                time.sleep(0.12)
++                self.prefill_done.set()
++                return []
++
++            def close(self):
++                self.jobs.clear()
++                self.pending_jobs.clear()
++                self.active_jobs.clear()
++
++        async def _run():
++            fake = _BusyPrefillGen()
++            with patch.dict(os.environ, {"EXL3_ASYNC_THREAD": "1"}), \
++                 patch.object(ag_mod, "Generator", return_value=fake), \
++                 patch.object(ag_mod, "Job", side_effect=lambda *a, **kw: _BusyPrefillJob(*a, **kw)):
++                agen = ag_mod.AsyncGenerator()
++                try:
++                    j = ag_mod.AsyncJob(agen, "prefill_mid_disconnect")
++                    # Wait until exl3-gen worker is inside the slow prefill chunk holding _gen_lock
++                    deadline = time.perf_counter() + 2.0
++                    while not fake.in_prefill.is_set() and time.perf_counter() < deadline:
++                        await asyncio.sleep(0.005)
++                    self.assertTrue(fake.in_prefill.is_set())
++
++                    # Client disconnects mid-prefill: cancel() queues into _pending_cancels and returns immediately
++                    await j.cancel()
++                    self.assertEqual(len(agen.jobs), 0)
++                    # wait_until_idle() MUST wait for the in-flight prefill AND pending cancel drain
++                    await agen.wait_until_idle()
++                    self.assertTrue(fake.prefill_done.is_set())
++                    self.assertTrue(fake.cancelled_drained)
++                    self.assertEqual(fake.num_remaining_jobs(), 0)
++                finally:
++                    await agen.close()
++
++        asyncio.run(_run())
++
++    def test_linear_pin_linears_page_lock_failure_keeps_vram_weights(self):
++        """v0.3.8.2: When host page-locking fails (e.g. Windows 50% memlock cap reached),
++        Linear.pin_linears() must fall back cleanly keeping weights resident in VRAM instead
++        of raising RuntimeError and failing vision requests with HTTP 500."""
++        import torch
++        from unittest.mock import patch
++        from exllamav3.modules import linear as lin_mod
++        from exllamav3.modules.quant import LinearFP16
++
++        if not torch.cuda.is_available():
++            self.skipTest("CUDA required")
++
++        dev = torch.device("cuda:0")
++        with torch.inference_mode():
++            mod = lin_mod.Linear.__new__(lin_mod.Linear)
++            mod.key = "vision.blocks.0.attn.qkv"
++            mod.device = dev
++            mod.lora_a_tensors = {}
++            mod.lora_b_tensors = {}
++            mod._lora_graph_src = ()
++            mod._lora_graphed = True
++            w = torch.randn((64, 64), dtype=torch.float16, device=dev)
++            b = torch.randn((64,), dtype=torch.float16, device=dev)
++            mod.inner = LinearFP16(64, 64, w, b, 64, 64, 0, 0, torch.half)
++            x = torch.randn((1, 4, 64), dtype=torch.float16, device=dev)
++            ref = mod.inner.forward(x, {}).clone()
++
++            with patch.object(
++                lin_mod,
++                "PinnedArena",
++                side_effect=RuntimeError("Pinned weights of vision.blocks.0.attn.qkv: could not page-lock 2 MiB of host memory (cudaErrorMemoryAllocation)"),
++            ):
++                # Must not raise
++                mod.pin_linears()
++
++            self.assertIs(mod.inner.weight, w)
++            self.assertEqual(mod.inner.weight.device, dev)
++            self.assertIsNone(getattr(mod.inner, "_pinned_arena", None))
++            self.assertIsNone(getattr(mod.inner, "_pinned_store", None))
++            out = mod.inner.forward(x, {})
++            self.assertEqual((out.float() - ref.float()).abs().max().item(), 0.0)
 +
 +
 +if __name__ == "__main__":

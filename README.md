@@ -64,19 +64,19 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install -r src\exllamav3\requirements.txt
 
 # 3. 安装打过补丁的 ExLlamaV3：从 Releases 下载最新版预编译包
-.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm0381.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
+.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm0382.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
 
 # 4. 安装 TabbyAPI
 .\.venv\Scripts\python -m pip install -e src\tabbyAPI
 ```
 
-- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系（`sm_86 / sm_89 / sm_120+PTX`）。**v0.3.8.1 在 `v0.3.8`（Wave-11）基础上新增 `EXL3-KFC v2` 满血适配与 3 项底层修复**：
-  - **原生 BF16/FP16 `shared_expert` 接入 40 层 Split CUDA Graph**：扩展 `BC_GatedMLP` 支持可选 `BC_LinearFP16` 句柄，让 `EXL3-KFC v2` 等保留原生 BF16 共享专家的模型完整并入 `EXL3_MOE_DECODE_GRAPH=1`（`DFlash2` 批量校验单轮耗时降 `-2.5%～-10.7%`，静态 128-token 逐词 100% 一致，兼容 3D 去审查 LoRA 0 次 Graph 重录）；
-  - **根治 PyTorch 2.11 + `cudaMallocAsync` 下 cuBLAS CUDA Graph `MemAlloc` 崩溃**：修复 `cublas_handle.cuh` 在非默认流/捕获流调用 `getCurrentCUDABlasHandle()` 时懒分配 32 MiB 每流工作区导致录制 `cudaGraphNodeTypeMemAlloc` 节点、第 2 次重放报 `invalid argument` 的缺陷，同时省去辅助流多余的 32 MiB 工作区；
-  - **修复 `block_sparse_mlp_cpu.py` 环境变量布尔解析**：统一通过 `_env_flag()` 将 `"0" / "false" / "off"` 识别为关闭，避免显式设置 `EXL3_MOE_CPU_PROMOTE_VERIFY=0` 等开关时被 Python 判真误开重型磁盘逐字节校验；
-  - **从 `v0.3.8` 升级**：覆盖安装 `v0.3.8.1` wheel 即可（`patches/tabbyAPI.patch`、草稿模型 `DFlash2-CN-V3-5.0bpw` 与提案头 v2 均未变更，无需重复下载）；如需切至 `EXL3-KFC-v2-3.50bpw`，参照 `llama-swap.example.yaml` 将 `qwen4-dflash-kfc` / `qwen4-dflash-kfc-lora` 调整为 `split=156`。
-  - **从 `v0.3.7` 升级**：除覆盖安装 `v0.3.8.1` wheel 外，在 `src\tabbyAPI` 还原至 `9c601088` 后**务必重打本版 `patches\tabbyAPI.patch`**（修复 `v0.3.7` 合并误插重复 `validate_context_length_async` 导致的 HTTP 500 故障）。
+- 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系（`sm_86 / sm_89 / sm_120+PTX`）。**v0.3.8.2 并发稳定性与锁页回退热修（纯 Python 更新，复用已验 `v0.3.8.1` 三架构 `.pyd`）**：
+  - **根治读图/借显存/LoRA 与 `AsyncGenerator` 后台线程竞态（`CUDA illegal memory access` → 503）**：为 `AsyncGenerator` 新增 `run_locked()` / `arun_locked()` / `wait_until_idle()` 与可重入 `pause_idle()`（并补齐 `EXL3_ASYNC_THREAD=0` 路径锁保护），在 TabbyAPI 读图微弹性借还、`/v1/model/vram/{lend,reclaim}` 与 LoRA 热插拔全过程静音并排空后台 `idle_work()`（`idle_rebalance_promote`）及中途断连遗留的 `_pending_cancels`，同步修复 `vision.py` 与 `router.py` 误对外层 `AsyncGenerator` 调用 `_sync_decode_boost_state()` 导致未生效的问题；
+  - **视觉塔 `pin_linears()` 页锁定失败优雅降级留显存**：当 32 GB 主机跑 `4.50bpw` 等高 bpw 混 K 长对话触及 Windows 默认 50% 锁页上限（~15.8 GiB）时，`Linear.pin_linears()` 捕获 `could not page-lock` 并保留该层权重在 GPU 显存中完成读图与懒卸载，避免读图返回 HTTP 500；
+  - **从 `v0.3.8.1` / `v0.3.8` 升级**：覆盖安装 `v0.3.8.2` wheel，并在 `src\tabbyAPI` 还原至 `9c601088` 后**重打本版 `patches\tabbyAPI.patch`**（草稿模型 `DFlash2-CN-V3` 与 65K 提案头 v2 无变动，无需重复下载）。
+  - **从 `v0.3.7` 升级**：除上述步骤外，重打本版 `patches\tabbyAPI.patch` 将一并修复 `v0.3.7` 合并误插重复 `validate_context_length_async` 导致的 HTTP 500 故障。
   - **从 `v0.3.6` 及更早版本升级**：除上述步骤外，PCIe 4.0 x16 主机建议在高速锁页档加入 `EXL3_MOE_PROMOTE_MAX_BUDGET=16`；从 `v0.3.5.1` 及更早版本升级还需将 `src\tabbyAPI\config.yml` 中的 `sysmem_recurrent_cache` 与 `sysmem_multimodal_cache` 扩至 `1024`。
+  - 此前 **`v0.3.8.1`** 新增的 `EXL3-KFC v2` 满血适配（原生 BF16/FP16 `shared_expert` 接入 40 层 Split CUDA Graph、PyTorch 2.11 `cudaMallocAsync` cuBLAS 抓图修复、`_env_flag` 解析修复）全部完整包含在本版中。
 - 第 4 步装 TabbyAPI 时**不要**带 `[cu13]` 之类的 extra，否则会装上官方的 ExLlamaV3，覆盖掉补丁版本。
 
 ### 自己编译（可选）
@@ -97,8 +97,8 @@ py -3.12 -m venv .venv
 - 主模型（二选一，均需自行下载，不在本仓库）：
   - 默认全精 4.22bpw：[`Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8`](https://huggingface.co/collections/komeijishiki/qwen4-35b-n20b-a3b-unbound-v14-exl3)（兼容旧版 `Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8`）
   - 可选逐专家混 K 轻量高敏版（`qwen4-dflash-kfc` / `qwen4-dflash-kfc-lora`）：推荐 [`spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw`](https://huggingface.co/spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw)（同样兼容原 [`v1-3.50bpw`](https://huggingface.co/spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw)；不含共享 `ngram_embedding.safetensors` 仅约 `17.10 GiB`，同盘可硬链接复用已有 `ngram_embedding.safetensors` 省 `19.37 GiB`；支持在 `qwen4-dflash-kfc-lora` 档毫秒级热插拔社区 PEFT 3D 路由专家投影 LoRA，如 `OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`、`nchapman/Qwen4-35B-A3B-Heretic-LoRA`）
-- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw`（推荐），在 [Releases v0.3.8.1](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.8.1)（与 v0.3.4～v0.3.8 文件一致）下载。它在 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 中文蒸馏版（V2）的基础上，进一步使用精确 $-\nabla E[L]$ 损失（`e2e_tv`）端到端精炼并量化为 EXL3 5.0bpw（Apache-2.0，压缩包内含详细改动说明），14 题未见 OOD 对称 ABBA 4/4 全胜 V2，中文接受长度再涨 `+5.18%`；如需沿用旧版 `V2` 仍可从 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 获取
-- 独立 65K 4-bit 草稿提案头 v2（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.8.1](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.8.1)（与 v0.3.2～v0.3.8 文件一致）下载 `Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip` 解压覆盖到 `models\` 目录。v2 在中英高频词表基础上强制补齐了 Qwen4 分词器全部 33 个特殊与控制符（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
+- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw`（推荐），在 [Releases v0.3.8.2](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.8.2)（与 v0.3.4～v0.3.8.1 文件一致）下载。它在 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 中文蒸馏版（V2）的基础上，进一步使用精确 $-\nabla E[L]$ 损失（`e2e_tv`）端到端精炼并量化为 EXL3 5.0bpw（Apache-2.0，压缩包内含详细改动说明），14 题未见 OOD 对称 ABBA 4/4 全胜 V2，中文接受长度再涨 `+5.18%`；如需沿用旧版 `V2` 仍可从 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 获取
+- 独立 65K 4-bit 草稿提案头 v2（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.8.2](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.8.2)（与 v0.3.2～v0.3.8.1 文件一致）下载 `Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip` 解压覆盖到 `models\` 目录。v2 在中英高频词表基础上强制补齐了 Qwen4 分词器全部 33 个特殊与控制符（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
 
 将模型目录与提案头文件放到 `models\` 下。若改用其他模型或自行二次压制的轻量化模型（见 `FEATURES.md` 中的保浅压深 `LOD-K3` 思路），修改 `llama-swap.yaml` 中的 `useModelName`、`--cpu-moe-split-experts` 与 `src\tabbyAPI\config.yml` 中的 `model_name` 即可。
 
