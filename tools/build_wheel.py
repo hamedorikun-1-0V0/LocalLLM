@@ -13,7 +13,16 @@ import sys
 import uuid
 from pathlib import Path
 
-from source_lib import ARCH, ROOT, materialize, require, rev, tree, verify_wheel
+from source_lib import (
+    ARCH,
+    ROOT,
+    materialize,
+    read_files,
+    require,
+    rev,
+    tree,
+    verify_wheel,
+)
 
 
 def compiler_environment(jobs, temp):
@@ -104,6 +113,15 @@ def check_architectures(binary, env):
     return result
 
 
+def with_fla_notice(data):
+    marker = b"[tool.setuptools.package-data]\nexllamav3 = [\n"
+    notice = b'    "vendor/fla/LICENSE",\n'
+    if notice in data:
+        return data
+    require(data.count(marker) == 1, "Review upstream package-data before building")
+    return data.replace(marker, marker + notice)
+
+
 def build(opts):
     require(os.name == "nt" and sys.version_info[:2] == (3, 12), "Use Windows Python 3.12")
     require(
@@ -121,19 +139,49 @@ def build(opts):
     require(
         not list(out.glob("exllamav3-*" + suffix + "-*.whl")), "Use a new output directory for a rebuild"
     )
-    work = opts.work.resolve() / uuid.uuid4().hex[:6]
-    work.mkdir(parents=True)
+    if opts.resume:
+        require(re.fullmatch("[a-f0-9]{6}", opts.resume), "Expected a six-character scratch ID")
+    work = opts.work.resolve() / (opts.resume or uuid.uuid4().hex[:6])
+    require(work.resolve().parent == opts.work.resolve(), "Invalid scratch directory")
+    if not opts.resume:
+        work.mkdir(parents=True)
     tmp = work / "t"
-    tmp.mkdir()
+    tmp.mkdir(exist_ok=True)
     env = compiler_environment(opts.jobs, tmp)
     src = work / "s"
-    materialize(opts.repo, commit, src)
+    if opts.resume:
+        # Only reuse a private build after reviewing the same source export.
+        files = {n: value for n, _, value in read_files(opts.repo, commit)}
+        require(
+            src.is_dir() and src.resolve().parent == work and not (src / ".git").exists(),
+            "Not a build export",
+        )
+        for name, data in files.items():
+            f = src / name
+            require(f.resolve().is_relative_to(src) and f.is_file(), "Missing build input " + name)
+            content = f.read_bytes()
+            require(
+                content == data or (name == "pyproject.toml" and content == with_fla_notice(data)),
+                "Changed build input " + name,
+            )
+        for f in src.rglob("*"):
+            if not f.is_file():
+                continue
+            key = f.relative_to(src).as_posix()
+            if key in files or key.startswith("exllamav3.egg-info/"):
+                continue
+            require(
+                key == "MANIFEST.in" and f.read_bytes() == b"\ninclude exllamav3/vendor/fla/LICENSE\n",
+                "Unexpected build input " + key,
+            )
+    else:
+        materialize(opts.repo, commit, src)
     # Setuptools package-data in the historical engine omits the vendored FLA notice.
     # Include the original notice from the Git tree in this disposable build only.
     require((src / "exllamav3/vendor/fla/LICENSE").is_file(), "Missing vendor license")
-    with (src / "MANIFEST.in").open("ab") as f:
-        f.write(b"\ninclude exllamav3/vendor/fla/LICENSE\n")
-    wheel_dir = work / "wheels"
+    metadata = src / "pyproject.toml"
+    metadata.write_bytes(with_fla_notice(metadata.read_bytes()))
+    wheel_dir = work / ("wheels-" + uuid.uuid4().hex[:6])
     print("Building", commit, "in", work, flush=True)
     subprocess.run(
         [
@@ -214,4 +262,7 @@ if __name__ == "__main__":
     p.add_argument("--work", type=Path, default=ROOT / "tmp/w", help="Short local scratch path for MSVC")
     p.add_argument("--out", type=Path, default=ROOT / "dist")
     p.add_argument("--jobs", type=int, default=4)
+    p.add_argument(
+        "--resume", help="Reuse a trusted local build's six-character scratch ID after a failure"
+    )
     build(p.parse_args())
