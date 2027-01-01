@@ -1,34 +1,108 @@
 #requires -Version 5.1
-# Fetch upstream ExLlamaV3 / TabbyAPI at the exact base commits, apply the patches,
-# and render llama-swap.yaml + TabbyAPI config.yml for this folder.
-# Safe to re-run: existing checkouts and rendered configs are left untouched.
+# Install the exact sources in versions.json from the forks, or reconstruct them
+# from the official bases with -Source Patch. Existing installations are preserved.
+param(
+    [ValidateSet("Fork","Patch")] [string]$Source = "Fork",
+    [switch]$CheckOnly
+)
 
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $src  = Join-Path $root "src"
-New-Item -ItemType Directory -Force $src | Out-Null
+$lock = [IO.File]::ReadAllText((Join-Path $root "versions.json")) | ConvertFrom-Json
+if ($lock.schema -ne 1) { throw "Unsupported versions.json schema" }
+$names = @("exllamav3","tabbyAPI")
 
-$repos = @(
-    @{ Name = "exllamav3"; Url = "https://github.com/turboderp-org/exllamav3.git"; Base = "e900f844f13616e818d686e6703232f64e9fdde9" },
-    @{ Name = "tabbyAPI";  Url = "https://github.com/theroyallab/tabbyAPI.git";    Base = "9c601088440e225979cc217473a767878beb024b" }
-)
+function Invoke-SourceGit {
+    param([string]$Repo, [string[]]$GitArgs)
+    $output = & git -C $Repo @GitArgs
+    if ($LASTEXITCODE -ne 0) { throw "git $($GitArgs[0]) failed in $Repo" }
+    return $output
+}
 
-foreach ($r in $repos) {
-    $dir   = Join-Path $src $r.Name
-    $patch = Join-Path $root ("patches\" + $r.Name + ".patch")
-    if (Test-Path (Join-Path $dir ".git")) {
-        Write-Host "[skip] $($r.Name) already exists at $dir" -ForegroundColor Yellow
+function Get-SourceDigest {
+    param([string]$Path)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $file = [IO.File]::OpenRead($Path)
+        try { return [BitConverter]::ToString($hasher.ComputeHash($file)).Replace("-","").ToLowerInvariant() }
+        finally { $file.Dispose() }
+    } finally { $hasher.Dispose() }
+}
+
+function Test-SourceLock {
+    param([string]$Repo, $Record)
+    $head = Invoke-SourceGit $Repo @("rev-parse","HEAD")
+    if ($head -ne $Record.revision -and $head -ne $Record.base) {
+        throw "Unexpected commit $head in $Repo"
+    }
+    $tree = Invoke-SourceGit $Repo @("write-tree")
+    if ($tree -ne $Record.tree) { throw "Unexpected source tree $tree in $Repo" }
+    Invoke-SourceGit $Repo @("diff","--quiet","--no-ext-diff","--")
+    if ($head -eq $Record.revision) {
+        Invoke-SourceGit $Repo @("diff","--cached","--quiet","--no-ext-diff","HEAD","--")
+    }
+    Write-Host "[verified] $Repo $tree" -ForegroundColor Green
+}
+
+foreach ($name in $names) {
+    $r = $lock.sources.$name
+    foreach ($id in @($r.revision,$r.base,$r.tree)) {
+        if ($id -notmatch '^[0-9a-f]{40}$') { throw "Invalid pinned commit or tree for $name" }
+    }
+    if ($r.branch -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._/-]*$' -or
+        ($r.tag -and $r.tag -notmatch '^localllm-v[0-9.]+$')) { throw "Invalid source ref for $name" }
+    if ($r.patch -ne "patches/$name.patch") { throw "Invalid patch path for $name" }
+    if ($Source -eq "Patch" -or $CheckOnly) {
+        $patch = Join-Path $root $r.patch
+        if ((Get-SourceDigest $patch) -ne $r.patch_sha256) {
+            throw "Patch digest mismatch for $name"
+        }
+    }
+}
+if (!$CheckOnly) { New-Item -ItemType Directory -Force $src | Out-Null }
+foreach ($name in $names) {
+    $r = $lock.sources.$name
+    $dir = Join-Path $src $name
+    if ($CheckOnly) {
+        Test-SourceLock $dir $r
         continue
     }
-    Write-Host "[clone] $($r.Url)" -ForegroundColor Cyan
-    git clone $r.Url $dir
-    if ($LASTEXITCODE -ne 0) { throw "git clone failed: $($r.Url)" }
-    git -C $dir -c advice.detachedHead=false checkout -b localllm $r.Base
-    if ($LASTEXITCODE -ne 0) { throw "Base commit $($r.Base) not found in $($r.Name). Upstream history may have been rewritten." }
-    Write-Host "[patch] $patch" -ForegroundColor Cyan
-    git -C $dir apply --binary --whitespace=nowarn $patch
-    if ($LASTEXITCODE -ne 0) { throw "git apply failed for $($r.Name)" }
+    if (Test-Path -LiteralPath (Join-Path $dir ".git")) {
+        Write-Host "[skip] $name checkout preserved. Use -CheckOnly to verify it." -ForegroundColor Yellow
+        continue
+    }
+    if (Test-Path -LiteralPath $dir) { throw "Refusing to replace $dir" }
+    $stage = Join-Path $src (".stage-" + $name + "-" + [guid]::NewGuid().ToString("N").Substring(0,8))
+    $aliasName = if ($Source -eq "Fork") { "fork" } else { "origin" }
+    $url = if ($Source -eq "Fork") { $r.fork } else { $r.upstream }
+    if ($url -notmatch '^https://github\.com/[\w.-]+/[\w.-]+\.git$') { throw "Unexpected source URL" }
+    Write-Host "[clone] $url" -ForegroundColor Cyan
+    Invoke-SourceGit $root @("clone","--quiet","--no-checkout","--no-recurse-submodules","--origin",$aliasName,
+                             "-c","core.autocrlf=false","--",$url,$stage)
+    if ($Source -eq "Fork") {
+        Invoke-SourceGit $stage @("remote","add","origin",$r.upstream)
+        if ($r.tag) {
+            $tagCommit = Invoke-SourceGit $stage @("rev-parse",("refs/tags/" + $r.tag + "^{commit}"))
+            if ($tagCommit -ne $r.revision) { throw "Source tag moved for $name" }
+        }
+        Invoke-SourceGit $stage @("merge-base","--is-ancestor",$r.base,$r.revision)
+        Invoke-SourceGit $stage @("merge-base","--is-ancestor",$r.revision,("refs/remotes/fork/" + $r.branch))
+        Invoke-SourceGit $stage @("checkout","-q","-B",$r.branch,$r.revision)
+        Invoke-SourceGit $stage @("branch","--set-upstream-to",("fork/" + $r.branch),$r.branch)
+    } else {
+        Invoke-SourceGit $stage @("checkout","-q","-b","localllm",$r.base)
+        Invoke-SourceGit $stage @("apply","--index","--binary","--whitespace=nowarn",(Join-Path $root $r.patch))
+    }
+    Test-SourceLock $stage $r
+    # The verified staging directory is a sibling on the same volume. Never
+    # overwrite a checkout if another process created it in the meantime.
+    if ([IO.Path]::GetDirectoryName($stage) -ne $src -or [IO.Path]::GetDirectoryName($dir) -ne $src) {
+        throw "Install paths are outside src"
+    }
+    [IO.Directory]::Move($stage,$dir)
 }
+if ($CheckOnly) { return }
 
 # Render templates (D:\LocalLLM -> this folder). Existing files are not overwritten.
 $rootYamlEsc = $root.Replace('\', '\\')

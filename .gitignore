@@ -8,6 +8,11 @@ logs/
 tmp/
 kv_disk_cache/
 expert_stats/
+profiles/
+dist/
+api_tokens.yml
+.env
+*.candidate
 __pycache__/
 *.pyc
 
