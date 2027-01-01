@@ -1,0 +1,358 @@
+{
+  "exllamav3": [
+    {
+      "tag": "localllm-v0.1.0",
+      "project_version": "v0.1.0",
+      "project_commit": "27cf0f68b3b60e70c387d8da7005c5236bccfb60",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "89468eff7a6577e243d04512ec29eaddf04aa032",
+      "tree": "7755e3e3bc30d0ff31cd5ed0e61152718aaaf114",
+      "patch_sha256": "40e7bb4207a1a68bd2e2f4d21589b1a29774ac41735f4750db7f79e5cc442873",
+      "changed_files": 80,
+      "files": 1081
+    },
+    {
+      "tag": "localllm-v0.2.0",
+      "project_version": "v0.2.0",
+      "project_commit": "93de7c1a034d6cc5e4ae5ac5378daa756cdb2d5a",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "004f4ab67ffeecc1203df4d1ce4fd37f038c4c41",
+      "tree": "a8dd7a1c8ab766726550496fcc01e702dc436f05",
+      "patch_sha256": "91e02d88970833f17ff3da263aabb2c34e516ffa50b2fb1a250d6e4820aed497",
+      "changed_files": 99,
+      "files": 1085
+    },
+    {
+      "tag": "localllm-v0.3.0",
+      "project_version": "v0.3.0",
+      "project_commit": "1d53ae72fffa3f346c0920cbbe6988e5a30460cb",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "28d53addb59536f6a7c8df844d760aa96960354e",
+      "tree": "a3ac69986249dc98c67fba3100daa54708fba499",
+      "patch_sha256": "2c4dcb655e1f997b5c8233a07d6b39a73cda386cc4811a985bed0f1582b4d078",
+      "changed_files": 143,
+      "files": 1101
+    },
+    {
+      "tag": "localllm-v0.3.2",
+      "project_version": "v0.3.2",
+      "project_commit": "44ad08a48838c71b4b5b6a3898c33bb3760087eb",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "67e9cab5baa4e6c3007dffa53bb82d3aaee39c10",
+      "tree": "cbbe1d01902152768d8c6ddd642ee313228865e6",
+      "patch_sha256": "2e413362e6e95f56133c2e8603e3e43a9d784832b439c81fac98beae5b75f0c0",
+      "changed_files": 157,
+      "files": 1106
+    },
+    {
+      "tag": "localllm-v0.3.3",
+      "project_version": "v0.3.3",
+      "project_commit": "b6a81de7a30b70ae97a5ddc5e882f67f3ff8f287",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "564f75b2a21ee43488fd5573360fe107f1ceb81e",
+      "tree": "787709cbb90df707289e54a2b1de94128ece3a0c",
+      "patch_sha256": "83fb98debb68d0f91378684f9811642eb6c4e301f11668be0975cc98e9b68753",
+      "changed_files": 159,
+      "files": 1107
+    },
+    {
+      "tag": "localllm-v0.3.4",
+      "project_version": "v0.3.4",
+      "project_commit": "944c6863c791b2f75c0949bb4d4f657fab7dd094",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "fa9c93487fde91137e805d41526d4a98132e7852",
+      "tree": "66dd1c8005457cd666877c299f5da6bb7fc3dd70",
+      "patch_sha256": "bcf1366a2cc17e4b6f94b15dabff533a5c07641c58e7cb5387921bcddf742fa0",
+      "changed_files": 160,
+      "files": 1108
+    },
+    {
+      "tag": "localllm-v0.3.5",
+      "project_version": "v0.3.5",
+      "project_commit": "1417cc0838adbb72fcaf08951904c099bad4a49d",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "67ceda51053383a3a123430e6f05773524a4439d",
+      "tree": "6b172c282758c2c9b47ea63757295fc2bda33c24",
+      "patch_sha256": "5f8ba52cecfe9d73de13929ebeba51f463cfeb3a948e831d8f62fe76a905f3b9",
+      "changed_files": 163,
+      "files": 1110
+    },
+    {
+      "tag": "localllm-v0.3.5.1",
+      "project_version": "v0.3.5.1",
+      "project_commit": "82bdc5049e6a5b0c7990e88ffe213485e92147fb",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "e0f5a13a5d939e40626c5cd5cc0b4640ab187cc0",
+      "tree": "1298d29a7ce443dcfd6adcd4402534b884028a8d",
+      "patch_sha256": "7b97b57ce6372306a4ab8def1c6e1c195783d18ab8d476d9acc6c82c866bc106",
+      "changed_files": 163,
+      "files": 1110
+    },
+    {
+      "tag": "localllm-v0.3.5.2",
+      "project_version": "v0.3.5.2",
+      "project_commit": "2cc79e4237ea2630f0c945117f82ff1aa9ef5ac3",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "17c9d6ab48fb3cc82cba893a6ff307f3da4ea455",
+      "tree": "36a99ff3c5508bdb7ad8a981700d95194421e166",
+      "patch_sha256": "e407f0fb285e58b6838e13f2ea9e062dc8bccb14450029328ff15b55598f367a",
+      "changed_files": 164,
+      "files": 1110
+    },
+    {
+      "tag": "localllm-v0.3.6",
+      "project_version": "v0.3.6",
+      "project_commit": "fcd38463f1f2bd154ce39f029f824b416b4f6d69",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "5857f8387d3808550d5e74bb272f3df1a4533c84",
+      "tree": "6fcc58bbccfc464008946435cd7896d463e9e9ee",
+      "patch_sha256": "0cbddfc8f9aadad4144a631dd7559cbf0519c60f487dd039eb45f0fe1663cafa",
+      "changed_files": 170,
+      "files": 1112
+    },
+    {
+      "tag": "localllm-v0.3.7",
+      "project_version": "v0.3.7",
+      "project_commit": "def70e2a5f4162a0fa1c833c3313c502d0411efc",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "158a118f3e059f800f865ab06a8841131e5de8c8",
+      "tree": "4d4fbe36203651ae05e0f7268b4a69e027dd99de",
+      "patch_sha256": "acb06b320e89e093075bbf01301043aed4c400882731444a0f9e61d37e2ac58e",
+      "changed_files": 214,
+      "files": 1124
+    },
+    {
+      "tag": "localllm-v0.3.8",
+      "project_version": "v0.3.8",
+      "project_commit": "1f9f675d3072bca1faa218bbec1cb1a4c8a75750",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "08258fa0cad63a24de473cdc49d38bcdf405d32a",
+      "tree": "4c9c9f66eaf97f6bd9d5863714d03b9ea3bf643f",
+      "patch_sha256": "c7f7fb04b2eda5982db8e13a28df3705586099fdb1817214f5360facbe9a283a",
+      "changed_files": 218,
+      "files": 1125
+    },
+    {
+      "tag": "localllm-v0.3.8.1",
+      "project_version": "v0.3.8.1",
+      "project_commit": "e9d34cb1d64ad2ed33b4d01ae15642efd9a04b0e",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "2f04a59294a271b98d531beed5b95fee297813e4",
+      "tree": "69dde01f4d6994a90fa1b69ee7ddf1d15f5a421a",
+      "patch_sha256": "228db408b2d669a9b4b6ab91366b29b34a60ab6e8b9006ada1dafa2527166a92",
+      "changed_files": 218,
+      "files": 1125
+    },
+    {
+      "tag": "localllm-v0.3.8.2",
+      "project_version": "v0.3.8.2",
+      "project_commit": "ec7273a01bf7fee10417db462821b88d122a734a",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "79ab0cbed5f45479ac22b0d233ea458c46ddabf2",
+      "tree": "d83d6a9bdcb418e216ddea14c19ff78e49bdb485",
+      "patch_sha256": "523a6c7b23f74ca0ce138a5769a6c1693cb23e84711810cc407f5ce65dcec74e",
+      "changed_files": 218,
+      "files": 1125
+    },
+    {
+      "tag": "localllm-v0.3.8.3",
+      "project_version": "v0.3.8.3",
+      "project_commit": "4d97a00e1fec7203995daa4c1c94e092b0bc5bc4",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "4826513c0b534e61bf8060d0839d87d91d396537",
+      "tree": "7288951cd9aba91dd7993170eb415d1fc229b84d",
+      "patch_sha256": "09a30196759edbd3105115ba0864678187c622b7b86e023aa8b653c13313020b",
+      "changed_files": 224,
+      "files": 1131
+    },
+    {
+      "tag": "localllm-v0.3.8.4",
+      "project_version": "v0.3.8.4",
+      "project_commit": "20c2480ad88a67652ebe8b8d9d0490c4cd603c16",
+      "upstream_base": "e900f844f13616e818d686e6703232f64e9fdde9",
+      "revision": "3caeb64cbbddc4137d581e9ebcd66e96f89b5323",
+      "tree": "19a95b44ae9ebc2fad1c59ab1f21916efca5ef41",
+      "patch_sha256": "5c6e7a979ce72115110440d45d44faf7a118c1b7952a53b8e98b975e76fa1450",
+      "changed_files": 228,
+      "files": 1135
+    }
+  ],
+  "tabbyAPI": [
+    {
+      "tag": "localllm-v0.1.0",
+      "project_version": "v0.1.0",
+      "project_commit": "27cf0f68b3b60e70c387d8da7005c5236bccfb60",
+      "upstream_base": "5a9afb1620734c22aeb46af86cdd6642ea7fa970",
+      "revision": "4afc539b740550b48c0e6a085bef86f74a9a71bd",
+      "tree": "c3ef2d6e3ae90bc9a4d147cbe73e733a30ad86df",
+      "patch_sha256": "c8570709db52ea24d7d9f1660b3990b2b2daf91e6121a3c896ebb7a1b3c304ce",
+      "changed_files": 7,
+      "files": 229
+    },
+    {
+      "tag": "localllm-v0.2.0",
+      "project_version": "v0.2.0",
+      "project_commit": "93de7c1a034d6cc5e4ae5ac5378daa756cdb2d5a",
+      "upstream_base": "5a9afb1620734c22aeb46af86cdd6642ea7fa970",
+      "revision": "9c965c4a43e85b6161c2ea7c1f22307d38d7290d",
+      "tree": "d2987558018e82056e9575c14653c56b3ab25ae6",
+      "patch_sha256": "51ac70ab1b023318d6eee7b7c4f2f09a1fcfb4e09222706af84653e789d19333",
+      "changed_files": 7,
+      "files": 229
+    },
+    {
+      "tag": "localllm-v0.3.0",
+      "project_version": "v0.3.0",
+      "project_commit": "1d53ae72fffa3f346c0920cbbe6988e5a30460cb",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "a3888c3e7d4bc7a67f1ecb05f52b6a62242a99bf",
+      "tree": "6517a4e1dfe3c62969e8534c117baf6dff07ba4b",
+      "patch_sha256": "3de3a88bb257d78b9be32e5e6623adeefc610f3bfc007037243960ebd623b647",
+      "changed_files": 10,
+      "files": 234
+    },
+    {
+      "tag": "localllm-v0.3.2",
+      "project_version": "v0.3.2",
+      "project_commit": "44ad08a48838c71b4b5b6a3898c33bb3760087eb",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "a3888c3e7d4bc7a67f1ecb05f52b6a62242a99bf",
+      "tree": "6517a4e1dfe3c62969e8534c117baf6dff07ba4b",
+      "patch_sha256": "3de3a88bb257d78b9be32e5e6623adeefc610f3bfc007037243960ebd623b647",
+      "changed_files": 10,
+      "files": 234
+    },
+    {
+      "tag": "localllm-v0.3.3",
+      "project_version": "v0.3.3",
+      "project_commit": "b6a81de7a30b70ae97a5ddc5e882f67f3ff8f287",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "a3888c3e7d4bc7a67f1ecb05f52b6a62242a99bf",
+      "tree": "6517a4e1dfe3c62969e8534c117baf6dff07ba4b",
+      "patch_sha256": "3de3a88bb257d78b9be32e5e6623adeefc610f3bfc007037243960ebd623b647",
+      "changed_files": 10,
+      "files": 234
+    },
+    {
+      "tag": "localllm-v0.3.4",
+      "project_version": "v0.3.4",
+      "project_commit": "944c6863c791b2f75c0949bb4d4f657fab7dd094",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "08b3ff4a70ce534bebc00f0352ac88e9f9829bb8",
+      "tree": "34fca419ea446e08486c4f3bf4f06da2f18447cc",
+      "patch_sha256": "9aaf879985b438abfd01a6425a7c2aa7e85c14e8655db4e64fa2aa3c92dabd06",
+      "changed_files": 11,
+      "files": 234
+    },
+    {
+      "tag": "localllm-v0.3.5",
+      "project_version": "v0.3.5",
+      "project_commit": "1417cc0838adbb72fcaf08951904c099bad4a49d",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "71fd463f9c5d1fbc0cd38b37a69ea5099663633c",
+      "tree": "65aa795843a8e44f9fec0c41474bc26f94889090",
+      "patch_sha256": "38666430b33d7e711659fca58b98875a2b0831aa25c37485a0585e322cc577da",
+      "changed_files": 13,
+      "files": 236
+    },
+    {
+      "tag": "localllm-v0.3.5.1",
+      "project_version": "v0.3.5.1",
+      "project_commit": "82bdc5049e6a5b0c7990e88ffe213485e92147fb",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "176cf4de3996a0d3278c780307986cc0cfa21083",
+      "tree": "d3804cfd74b9a412f7d6e23826abd57a103d872b",
+      "patch_sha256": "a29dc6ec450fd0bc46f43f4ee62808aa1142956367695854e23ba0b579eb10e5",
+      "changed_files": 14,
+      "files": 237
+    },
+    {
+      "tag": "localllm-v0.3.5.2",
+      "project_version": "v0.3.5.2",
+      "project_commit": "2cc79e4237ea2630f0c945117f82ff1aa9ef5ac3",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "a6f231fc2841535f44760827626ef7df1490e22a",
+      "tree": "96785736d7395b55242aab1488d5b73c73516144",
+      "patch_sha256": "adc08bd921bc55e1fd96b5e579da70f5638af3c7610b156bb43f3ec5f630c6e0",
+      "changed_files": 16,
+      "files": 238
+    },
+    {
+      "tag": "localllm-v0.3.6",
+      "project_version": "v0.3.6",
+      "project_commit": "fcd38463f1f2bd154ce39f029f824b416b4f6d69",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "a6f231fc2841535f44760827626ef7df1490e22a",
+      "tree": "96785736d7395b55242aab1488d5b73c73516144",
+      "patch_sha256": "adc08bd921bc55e1fd96b5e579da70f5638af3c7610b156bb43f3ec5f630c6e0",
+      "changed_files": 16,
+      "files": 238
+    },
+    {
+      "tag": "localllm-v0.3.7",
+      "project_version": "v0.3.7",
+      "project_commit": "def70e2a5f4162a0fa1c833c3313c502d0411efc",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "076013d48f2b898756e08981340fc80041d77ccb",
+      "tree": "33f731abccb806cf4ad2292715c9f33b2d64a940",
+      "patch_sha256": "9b563b2c7400a87473d06768b273a66582a4a40b0274b0123b1b739137edb2b3",
+      "changed_files": 43,
+      "files": 238
+    },
+    {
+      "tag": "localllm-v0.3.8",
+      "project_version": "v0.3.8",
+      "project_commit": "1f9f675d3072bca1faa218bbec1cb1a4c8a75750",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "1a4632b90c2298eab3432eeef60959e65066f9f6",
+      "tree": "721c09c368814e5b551f5d9070258e927442828a",
+      "patch_sha256": "5ee1250cab4f269d6aab942ab47efcfb4802e506ff797e43a697c3f2bccacfcf",
+      "changed_files": 43,
+      "files": 238
+    },
+    {
+      "tag": "localllm-v0.3.8.1",
+      "project_version": "v0.3.8.1",
+      "project_commit": "e9d34cb1d64ad2ed33b4d01ae15642efd9a04b0e",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "1a4632b90c2298eab3432eeef60959e65066f9f6",
+      "tree": "721c09c368814e5b551f5d9070258e927442828a",
+      "patch_sha256": "5ee1250cab4f269d6aab942ab47efcfb4802e506ff797e43a697c3f2bccacfcf",
+      "changed_files": 43,
+      "files": 238
+    },
+    {
+      "tag": "localllm-v0.3.8.2",
+      "project_version": "v0.3.8.2",
+      "project_commit": "ec7273a01bf7fee10417db462821b88d122a734a",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "0ef6b32885efe982e7069453201286936ab0ac21",
+      "tree": "e705032192946314e77eea414f8baeab12aa0b2d",
+      "patch_sha256": "c7396326320bfc69f64111518b888910fb039e4f61f1da155d614f6bb3811197",
+      "changed_files": 43,
+      "files": 238
+    },
+    {
+      "tag": "localllm-v0.3.8.3",
+      "project_version": "v0.3.8.3",
+      "project_commit": "4d97a00e1fec7203995daa4c1c94e092b0bc5bc4",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "17847c39d545fe61a32b3949f223cdc6561f08c5",
+      "tree": "3a111dae89941cf735ea4cfbb993b6fe5f2bd047",
+      "patch_sha256": "f529e2db652d52e7f44ed0d5f3449de852ff017aa757182190716913ff5fdffc",
+      "changed_files": 50,
+      "files": 240
+    },
+    {
+      "tag": "localllm-v0.3.8.4",
+      "project_version": "v0.3.8.4",
+      "project_commit": "20c2480ad88a67652ebe8b8d9d0490c4cd603c16",
+      "upstream_base": "9c601088440e225979cc217473a767878beb024b",
+      "revision": "17847c39d545fe61a32b3949f223cdc6561f08c5",
+      "tree": "3a111dae89941cf735ea4cfbb993b6fe5f2bd047",
+      "patch_sha256": "f529e2db652d52e7f44ed0d5f3449de852ff017aa757182190716913ff5fdffc",
+      "changed_files": 50,
+      "files": 240
+    }
+  ]
+}
