@@ -239,7 +239,7 @@ models:
 
   "qwen4-dflash-kfc":
     name: "Qwen4-35B EXL3-KFC-v2-3.50 (256K + DFlash2-V3 · 日常主力)"
-    description: "v0.3.8.3 Wave-11 混K日常主力档 (EXL3-KFC-v2-3.50bpw，split=156)：单核 7 档合一 dp4a + 多流 CUDA Graph DAG + 原生 BF16 共享专家接入 40 层 Split CUDA Graph + 半比特 AVX-VNNI/Split-K + Shadow 零 D2H 动态换槽 (52 钉死 + 48 动态槽) + BOOST-03 弹性热槽 (最多 +12 席，本地显存地板 512 MiB) + 变长 INT8 预填去碎片 + 256K QSA 8,6 KV + 按需读图 + DFlash2-CN-V3 + 65K 提案头"
+    description: "v0.3.8.4 Wave-11 混K日常主力档 (EXL3-KFC-v2-3.50bpw，split=156)：单核 7 档合一 dp4a + 多流 CUDA Graph DAG + 原生 BF16 共享专家接入 40 层 Split CUDA Graph + 半比特 AVX-VNNI/Split-K + Shadow 零 D2H 动态换槽 (52 钉死 + 48 动态槽) + 动态槽零磁盘弹性借还与 16K 弹性大预填 (EXL3_PREFILL_ELASTIC_JUMBO=1，>=48K 自动 0.27s 借 2.5G / 0.63s 收回) + BOOST-03 弹性热槽 (最多 +12 席，本地显存地板 512 MiB) + 变长 INT8 预填去碎片 + 256K QSA 8,6 KV + 按需读图 + DFlash2-CN-V3 + 65K 提案头"
     aliases:
       - "Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw"
       - "Qwen4-35B-A3B-EXL3-KFC-3.50bpw"
@@ -305,7 +305,7 @@ models:
       - "EXL3_QSA_VEGAS=1"
       - "EXL3_QSA_BULK_STAGE_MAX_PAGES=2048"
       - "EXL3_PREFILL_BOOST_CHUNK=8192"
-      - "EXL3_PREFILL_ELASTIC_JUMBO=0"
+      - "EXL3_PREFILL_ELASTIC_JUMBO=1"
       - "EXL3_MOE_BUFFERED_RECLAIM=1"
       - "EXL3_PREFILL_ELASTIC_MIN_TOKENS=49152"
       - "EXL3_PREFILL_ELASTIC_LEND_MB=2560"
@@ -366,7 +366,7 @@ models:
 
   "qwen4-dflash-kfc-lora":
     name: "Qwen4-35B EXL3-KFC-v2-3.50 (256K + DFlash2-V3 · 热插拔LoRA)"
-    description: "v0.3.8.3 Wave-11 混K热插拔LoRA专档（与 qwen4-dflash-kfc 使用相同的推理参数，关闭磁盘 KV 缓存以支持热切换 LoRA；加载 PEFT 3D 路由专家输出投影时逐个核验全部 256 个专家，不合规的适配器直接拒绝，0 Graph 重录，split=156）"
+    description: "v0.3.8.4 Wave-11 混K热插拔LoRA专档（与 qwen4-dflash-kfc 使用相同的推理参数并启用零磁盘动态槽弹性 16K 大预填，关闭磁盘 KV 缓存以支持热切换 LoRA；加载 PEFT 3D 路由专家输出投影时逐个核验全部 256 个专家，不合规的适配器直接拒绝，0 Graph 重录，split=156）"
     aliases:
       - "qwen4-kfc-v2-lora"
       - "qwen4-dflash-kfc-v2-lora"
@@ -430,7 +430,7 @@ models:
       - "EXL3_QSA_VEGAS=1"
       - "EXL3_QSA_BULK_STAGE_MAX_PAGES=2048"
       - "EXL3_PREFILL_BOOST_CHUNK=8192"
-      - "EXL3_PREFILL_ELASTIC_JUMBO=0"
+      - "EXL3_PREFILL_ELASTIC_JUMBO=1"
       - "EXL3_MOE_BUFFERED_RECLAIM=1"
       - "EXL3_PREFILL_ELASTIC_MIN_TOKENS=49152"
       - "EXL3_PREFILL_ELASTIC_LEND_MB=2560"
@@ -491,7 +491,7 @@ models:
 
   "qwen4-dflash-kfc-450":
     name: "Qwen4-35B EXL3-KFC-v2-4.50 (256K + DFlash2-V3 · 高精度)"
-    description: "v0.3.8.3 高精度混K档 (EXL3-KFC-v2-4.50bpw，split=180，8 个动态槽较 32 槽约省 1.5 GiB 物理内存，按层自动选择 4 或 5 位动态上限 EXL3_MOE_MIXED_DYN_MAX_K=auto)。使用独立热度目录，锁页预算 11 GiB，连续长输入预填上限 4096。支持 256K QSA 8,6 KV、按需读图、DFlash2-CN-V3 与 65K 提案头。"
+    description: "v0.3.8.4 高精度混K档 (EXL3-KFC-v2-4.50bpw，split=180，8 个动态槽较 32 槽约省 1.5 GiB 物理内存，按层自动选择 4 或 5 位动态上限 EXL3_MOE_MIXED_DYN_MAX_K=auto，配合双区选择性锁页实现全 40 层 6,307/6,307 可换入专家 100% 锁页与全层 BOOST-03，并支持 Vision 读图零磁盘微借 960+ MiB)。使用独立热度目录，锁页预算 11 GiB，连续长输入预填上限 4096；若宿主机内存充裕可改设 EXL3_MOE_MIXED_DYN_SLOTS=32 与 EXL3_PREFILL_ELASTIC_JUMBO=1 解锁 16K 弹性大预填。支持 256K QSA 8,6 KV、按需读图、DFlash2-CN-V3 与 65K 提案头。"
     aliases:
       - "Qwen4-35B-A3B-EXL3-KFC-v2-4.50bpw"
       - "qwen4-kfc-450"
