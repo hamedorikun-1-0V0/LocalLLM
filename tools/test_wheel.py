@@ -101,6 +101,24 @@ def worker(kind, scratch, out):
     raise SystemExit(result)
 
 
+def result_counts(xml):
+    from source_lib import require
+
+    suite = xml.find("testsuite")
+    total, failed, errors, skips = (
+        int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")
+    )
+    # pytest 9 includes successful subtests in the aggregate, even though they
+    # have no separate testcase element. Report top-level testcases separately.
+    cases = list(suite.iter("testcase"))
+    reasons = Counter(el.attrib.get("message", "") for el in suite.iter("skipped"))
+    require(
+        total >= len(cases) > skips and failed + errors == 0 and sum(reasons.values()) == skips,
+        "Empty, inconsistent or failed test report",
+    )
+    return dict(passed=len(cases) - skips, skipped=skips, subtests=total - len(cases), skip_reasons=reasons)
+
+
 def main():
     from source_lib import materialize, require, rev, verify_wheel
 
@@ -139,16 +157,7 @@ def main():
                 check=True,
             )
             xml = ElementTree.parse(out / (kind + ".xml"))
-            suite = xml.find("testsuite")
-            n, fail, errors, skip = [
-                int(suite.attrib[k]) for k in ("tests", "failures", "errors", "skipped")
-            ]
-            require(n > skip and fail + errors == 0, "Empty or failed suite: " + kind)
-            results[kind] = dict(
-                passed=n - skip,
-                skipped=skip,
-                skip_reasons=Counter(el.attrib.get("message", "") for el in xml.iter("skipped")),
-            )
+            results[kind] = result_counts(xml)
     require(all(rev(root / k) == r for k, r in heads.items()), "A component changed during verification")
     (out / "report.json").write_text(
         json.dumps(dict(sources=heads, wheel=info, results=results), indent=2), encoding="utf-8"

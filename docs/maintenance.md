@@ -72,6 +72,8 @@ python tools/release.py candidate --version 0.3.8.5 --out tmp/rc-0385
 4. 在隔离进程中加载解包后的 Wheel，验证来源并运行引擎及 TabbyAPI 测试。具备固定专家交换功能的候选还会运行混合位宽专项。核对报告里的跳过项，必要时补齐机器或模型再测。
 5. 检查候选目录下的 `versions.json`、`patches`、`artifacts`、`tests/report.json`、`checks.json` 与 `SHA256SUMS.txt`。在独立的主仓发版分支使用 `--apply` 可以写回清单及补丁，或自行复制这三个文件。补丁按字节生成，无需经过 PowerShell 重定向。
 
+如果编译已结束但封装失败，保留本机可信的临时目录。可用 `python tools/build_wheel.py --version 0.3.8.5 --repo src/exllamav3 --work tmp/w --resume <构建时打印的六位目录名> --out tmp/rebuilt` 恢复。脚本会逐文件核对同一个提交的输入，然后复用已有编译产物。重新生成的 Wheel 仍需传入 `candidate --wheel` 完成回归。报告中 `passed`、`skipped` 统计顶层用例，`subtests` 单独记录 pytest 的子测试。
+
 仅准备功能分支时，使用 `--preview feature/kfc --version 0.3.8.4+kfc.1`。预览允许额外加 `--source-only` 只准备源码与补丁，此结果不能当作已验收的二进制发布。正式版本的清单先记录校验过的 Wheel，若附带单独分发的模型或草稿资产，发布前另行确认对应版本和摘要。
 
 ## 发布、比较和回退

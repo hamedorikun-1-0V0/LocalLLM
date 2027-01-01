@@ -6,10 +6,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from build_wheel import with_fla_notice
 from release import changes, duplicate_defs, patch_bytes, verify_record
 from source_lib import ROOT, digest, git, load_lock, materialize, replay, rev, tree
+from test_wheel import result_counts
 from upstream import review
 
 
@@ -113,6 +116,25 @@ class SourceFixture(unittest.TestCase):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_subtests_are_separate(self):
+        xml = ElementTree.fromstring(
+            '<testsuites><testsuite tests="7" failures="0" errors="0" skipped="1">'
+            '<testcase/><testcase><skipped message="OS"/></testcase>'
+            "</testsuite></testsuites>"
+        )
+        self.assertEqual(result_counts(xml), dict(passed=1, skipped=1, subtests=5, skip_reasons={"OS": 1}))
+        xml.find("testsuite").set("failures", "1")
+        with self.assertRaises(ValueError):
+            result_counts(xml)
+
+    def test_vendor_notice_in_package(self):
+        config = b'[tool.setuptools.package-data]\nexllamav3 = [\n    "py.typed",\n]\n'
+        packed = with_fla_notice(config)
+        self.assertIn(b'"vendor/fla/LICENSE"', packed)
+        self.assertEqual(packed, with_fla_notice(packed))
+        with self.assertRaises(ValueError):
+            with_fla_notice(b"[unexpected]\n")
+
     def test_patch_integrity(self):
         for record in load_lock()["sources"].values():
             self.assertEqual(digest((ROOT / record["patch"]).read_bytes()), record["patch_sha256"])
