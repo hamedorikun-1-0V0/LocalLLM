@@ -1,5 +1,7 @@
 # LocalLLM
 
+> 本分支提供 LocalLLM 的源码维护流程，锁定的正式版仍是 v0.3.8.4。新安装默认取两个 Fork 的指定提交。查看[版本清单](versions.json)、[16 个历史版本](docs/source-history.json)和[维护手册](docs/maintenance.md)。
+
 在 12GB 显卡 + 32GB 内存的 Windows 电脑上本地运行 Qwen4-35B-A3B（MoE）的一套改造：
 
 - 给 [ExLlamaV3](https://github.com/turboderp-org/exllamav3) 和 [TabbyAPI](https://github.com/theroyallab/tabbyAPI) 打的补丁，覆盖 CPU/GPU 混合 MoE（含 AVX-VNNI 单遍 8 行零溢出核与 **Wave-11 半比特 `1.5/2.5/3.5 bpw` AVX-VNNI + Split-K + 8-row pair**、**逐专家混 K [`EXL3-KFC`] 全速引擎**：单核 7 档合一 `dp4a_mixed`、多流并发 CUDA Graph DAG、Shadow 零 D2H 影子动态换槽与 `EXL3_MOE_MIXED_DYN_MAX_K=auto` 按层自适应 4/5 位上限、**双区选择性 MoE 锁页与精确下游规划器**、**Shadow 动态槽零磁盘弹性借还与 16K 弹性大预填（含容量门禁）**、零重录 `BOOST-03` 弹性热槽、变长批量反重排核 `moe_unswizzle_trellis_var` 与预填去碎片、Intel 异构 P/E 双门铃与加权调度、单核融合 `topk+issue` 与 GPU `wait+collect`、1-Barrier 全 warp 并行预填路由核、Ada `bsz=2` MMA 与空行掩码快退、18 核 `dp4a` 栈溢出清零、整数平面 `1..8 bpw` 反洗牌、MoE FP16 归约寄存器 FP32 防溢出及零重捕长寿 MoE Decode Graph 底层原语）、`M <= 16` 模板化确定性 Split-K EXL3 GEMM + `sm_89 EXL3_GEMM_H_ACC=1` + `CoopKernelAutotuner v12` 干净 L2 自动调优、投机解码与独立 65K 4-bit 无损草稿提案头（v2 补齐全部 33 控制符 + 1024 行动态上下文 OOV 环与尾部 2048 近因优先）、严格无损 `BurstEdit` 代码爆发状态机与 4 态 `ParametricSAM` 规范滚动哈希（含局部编辑 4-tok 快速重同步）、`DSpark` 三档上下文成本调度（`Short <8K` / `MidLong 8K..24K` / `UltraLong >=24K`）、双缓冲异步前瞻起草（`EXL3_DRAFT_AHEAD`）、零磁盘弹性解码增益热槽（`EXL3_MOE_DECODE_BOOST_SLOTS`，含未锁页专家跳过防护与双向状态同步）、FP64 无偏最大耦合验证核与图安全静态缓冲（`EXL3_MC_FAST`）、避让 CPU 窗 Warp-per-Tile 合并批换槽全栈（`EXL3_MOE_PROMO_BATCH` / `EXL3_MOE_PROMO_FAST` / PCIe 4.0 `EXL3_MOE_PROMOTE_MAX_BUDGET=16`）、64 MiB 默认流式词表 RAM 缓存（`EXL3_EMBED_CACHE_MB` + Windows 流式 `Embedding.prefetch_tokens`）与跨块前瞻 PLE 异步预取、自适应单 Warp `GDN V_SPLIT=8/16` 核、运行期 LoRA（含 CUDA Graph 热插拔、Win10 防 TDR 拆弹、**全 256 专家严验的 PEFT 3D `mlp.experts` 输出空间低秩投影折叠**、TabbyAPI 原子热替换与 `/lora-adapters` WebUI 面板）、256K～512K 长上下文矢量化 QSA（含 `NS-04` 跨验证行打包打分核 `EXL3_QSA_PACKED_FEWQ`、Triton 宽行 `paged decode` + `FAST_PREFIX`、超过 `EXL3_QSA_STATIC_SCORE_MB` 动态 QSA score 缓冲与 CUDA Graph 热补丁、500K QSA/MoE 锁页协同上限与 2 的幂页桶扩容去重、稠密预填/`kv_only` 跳过冗余索引 Q 投影、量化 KV scale 有限夹断与非有限读端清零）、层优先多块溢出 MoE 预填调度（`EXL3_PREFILL_LAYER_MAJOR=1`，带层内 4K sub-chunk 与 L0 锁页预取）、`4K/16K` 混合 GDN 检查点阶梯 + 活跃锚点钉扎 + `R5` 末条消息边界 GDN 检查点 + 低内存检查点保底淘汰修复、C++ `BC_LoopDetector` 与 `R6` 可配 DevCtx/GEMV 工作区缩池、并发混合批墙钟赤字公平调度（`EXL3_MIXED_FAIR_SCHED=1`）与闲时热槽预整理、非严格前缀缓存拼接（RelayCaching）配合 TabbyAPI `F3` 256-tok 系统提示词页边界对齐与跨修改隐藏 `<think>` 精确回放、Windows WDDM 混合异步预填与取消穿透/异常锁存/断连安全锁屏障（`EXL3_ASYNC_THREAD=1`）、32GB 物理内存统一守门护栏（`HostRamGuard` / `EXL3_RAM_HEADROOM_MIB`）、Qwen-VL 极端长宽比双端夹断与多图批量懒装卸（含部分加载 OOM 回滚重试、`sha256` 指纹缓存与坏图 HTTP 400）、弹性借显存 16K 巨块预填与缓冲归还、Win32 无缓冲模型加载、自适应动态换槽（含可选 `EXL3_MOE_PROMOTE_ADAPTIVE=2` 低换槽模式与零漏计遥测），以及 Windows WDDM 显存后备 Commit 释放（省约 `10 GiB` 系统提交，带分段所有权核验恢复、向量化扫页、空闲延迟重释、大预填前零窗口主动护盘、裸 DXGI 留白分块护栏、`pinned_host_alloc_guard` 零误报与 100ms 物理显存+D3DKMT 驱逐双保险看门狗）、三源真值驻留预订与 `SpillGuard` 安全扩容
@@ -27,7 +29,10 @@
 ```
 patches/exllamav3.patch     ExLlamaV3 补丁
 patches/tabbyAPI.patch      TabbyAPI 补丁
-setup.ps1                   拉取上游源码、打补丁、生成配置
+versions.json               锁定上游基底、两个 Fork 的提交和文件树、补丁及发布文件摘要
+setup.ps1                   按清单安装并生成配置，可选上游加补丁路径
+tools/release.py            校验版本、生成差异和验收候选版
+tools/upstream.py           按需检查上游更新与冲突
 build_exllamav3.ps1         编译 ExLlamaV3
 llama-swap.example.yaml     llama-swap 配置模板（10 个公开可运行档位，含 3 个 EXL3-KFC 混 K 档）
 tabby_config.example.yml    TabbyAPI 配置模板
@@ -45,18 +50,19 @@ warm_start_prompts.json     前缀预热内容
 | ExLlamaV3 | [`e900f844`](https://github.com/turboderp-org/exllamav3/commit/e900f844f13616e818d686e6703232f64e9fdde9)（dev 分支，v1.7.1 之后；已挑选合入至上游 `v1.7.6+dev` 截至 2026-12-29 的多项无损核心核、CUDA Graph 运行期 LoRA 与优化） |
 | TabbyAPI | [`9c601088`](https://github.com/theroyallab/tabbyAPI/commit/9c601088440e225979cc217473a767878beb024b)（main 分支，并挑选合入截至 2026-12-29 的运行期 LoRA 热替换、思考块 WebUI 与工具流修复） |
 
-补丁要打在这两个提交上。上游更新后不保证还能直接打上去。
+上表是补丁基底。完整源码可直接浏览 [ExLlamaV3 维护分支](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) 和 [TabbyAPI 维护分支](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm)。默认安装固定到清单中的完整提交号，分支前进后仍可复现该版本。补丁方式请使用清单内指定的官方基底。
 
 ## 安装
 
 需要：Windows 10/11、NVIDIA 显卡（RTX 30 / 40 / 50 系，驱动支持 CUDA 13）、Python 3.12、Git、[llama-swap](https://github.com/mostlygeek/llama-swap)（`scoop install llama-swap`，或者把 `llama-swap.exe` 放到本目录）。
 
 ```powershell
-git clone https://github.com/hamedorikun-1-0V0/LocalLLM.git
+git clone -b maintenance/source-branches https://github.com/hamedorikun-1-0V0/LocalLLM.git
 cd LocalLLM
 
-# 1. 拉上游源码、打补丁、生成 llama-swap.yaml 和 src\tabbyAPI\config.yml
+# 1. 从 Fork 获取锁定的源码并生成配置。需要从官方基底还原时，首装可改用 .\setup.ps1 -Source Patch
 .\setup.ps1
+.\setup.ps1 -CheckOnly
 
 # 2. Python 环境
 py -3.12 -m venv .venv
