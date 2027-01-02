@@ -3,12 +3,20 @@
 # from the official bases with -Source Patch. Existing installations are preserved.
 param(
     [ValidateSet("Auto","Bundle","Fork","Patch")] [string]$Source = "Auto",
+    [string]$ModelsPath,
     [switch]$CheckOnly
 )
 
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $src  = Join-Path $root "src"
+if ($ModelsPath) {
+    $weights = Get-Item -LiteralPath $ModelsPath -ErrorAction Stop
+    if (!$weights.PSIsContainer -or $weights.PSProvider.Name -ne "FileSystem") {
+        throw "ModelsPath must be an existing model directory"
+    }
+    $ModelsPath = $weights.FullName
+}
 $lock = [IO.File]::ReadAllText((Join-Path $root "versions.json")) | ConvertFrom-Json
 if ($lock.schema -ne 1) { throw "Unsupported versions.json schema" }
 # Candidate branches can be local. Rebuild their trees without unpublished Git refs.
@@ -151,6 +159,18 @@ foreach ($t in $renders) {
     }
     $text = [IO.File]::ReadAllText((Join-Path $root $t.From), [Text.Encoding]::UTF8)
     $text = $text.Replace('D:\\LocalLLM', $rootYamlEsc).Replace('D:\LocalLLM', $root)
+    if ($ModelsPath) {
+        # Render only the three weight locations. Runtime data stays in this checkout.
+        $defaultModels = Join-Path $root "models"
+        if ($t.From -eq "llama-swap.example.yaml") {
+            $argPath = if ($ModelsPath -match '\s') { '"' + $ModelsPath + '"' } else { $ModelsPath }
+            $text = $text.Replace("--draft-model-dir $defaultModels", "--draft-model-dir $argPath")
+            $text = $text.Replace($defaultModels.Replace('\','\\') + '\\', $ModelsPath.TrimEnd('\').Replace('\','\\') + '\\')
+        } else {
+            $modelScalar = ConvertTo-Json -InputObject $ModelsPath -Compress
+            $text = $text.Replace("model_dir: $defaultModels", "model_dir: $modelScalar")
+        }
+    }
     [IO.File]::WriteAllText($t.To, $text, (New-Object Text.UTF8Encoding($false)))
     Write-Host "[write] $($t.To)" -ForegroundColor Green
 }

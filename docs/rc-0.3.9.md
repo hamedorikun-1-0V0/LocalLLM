@@ -36,7 +36,7 @@
 ## 安装、升级和回退
 
 1. 保留原安装目录。在单独的短路径解压候选包，建议目录名不带空格。按 [README](../README.md#安装) 安装。初次运行 `setup.ps1` 会核验 `dist` 中两个 Git bundle 和一个 Wheel，再还原两份源码。Git bundle 只包含各自候选分支可追溯的历史。版本清单不引用未创建的正式标签。
-2. 准备 Python 3.12、PyTorch 2.11.0+cu130、其余 Python 依赖、llama-swap 和所需模型。可以复用 v0.3.8.4 的模型、DFlash2 CN V3 与 65K 提案头。已有模型在其他目录时，在新安装的 `src\tabbyAPI\config.yml` 中设置 `model_dir`，并同步调整 `llama-swap.yaml` 的 `--draft-model-dir` 和 `EXL3_DRAFT_PROPOSAL_HEAD`。确认生成的运行路径都指向新目录。
+2. 准备 Python 3.12、PyTorch 2.11.0+cu130、其余 Python 依赖、llama-swap 和所需模型。首次安装可运行 `.\setup.ps1 -ModelsPath D:\LocalLLM\models` 复用 v0.3.8.4 的模型、DFlash2 CN V3 与 65K 提案头。新生成的 `src\tabbyAPI\config.yml` 和 `llama-swap.yaml` 会一起更新模型、草稿和提案头路径。缓存、日志和热度仍在新目录中。
 3. 使用 `llama-swap.exe -config llama-swap.yaml -validate` 检查配置，完整新模板应报告 12 个模型。安装器会跳过已有 YAML。沿用旧配置时，可对照模板补上两个锚点及代码档并重启托盘。缺少对应模型 ID 时，托盘会隐藏该选项。
 4. 试用前先退出旧托盘并让旧后端释放显存。两个版本使用同一个托盘互斥锁和本机代理端口。需要回退时退出候选版，再从原目录启动。旧版引擎、接口与配置保留为一套，避免跨版本混用。
 

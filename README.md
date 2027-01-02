@@ -60,6 +60,7 @@ warm_start_prompts.json     前缀预热内容
 ```powershell
 # 1. 把候选包解压到独立短目录，在有 setup.ps1 的目录中运行
 # 默认校验并读取 dist 里的两个 Git bundle 和 Wheel。安装依赖仍需网络或本地包缓存。
+# 若要复用已有的整个模型目录，第一个命令可改为 .\setup.ps1 -ModelsPath D:\LocalLLM\models
 .\setup.ps1
 .\setup.ps1 -CheckOnly
 
