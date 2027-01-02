@@ -2,6 +2,8 @@
 # Empty context lines in unified diffs must retain their leading ASCII space.
 # The release command checks whitespace on the actual component commits.
 *.patch -text -whitespace
+# Keep the checked-out lock byte-identical to the generated candidate digest.
+versions.json text eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.vbs text eol=crlf

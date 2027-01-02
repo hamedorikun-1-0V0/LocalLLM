@@ -1,5 +1,5 @@
 diff --git a/backends/exllamav3/model.py b/backends/exllamav3/model.py
-index 0ffd17c..e39b9b6 100644
+index 0ffd17c65c979599a04f4348b3deb209aab1cde1..e39b9b6141624e503eb633ddb32d8c547a96e080 100644
 --- a/backends/exllamav3/model.py
 +++ b/backends/exllamav3/model.py
 @@ -1,10 +1,13 @@
@@ -959,7 +959,7 @@ index 0ffd17c..e39b9b6 100644
                      []
                      if in_reasoning and not (phases.engine_trigger or phases.gated)
 diff --git a/backends/exllamav3/vision.py b/backends/exllamav3/vision.py
-index c2cd150..145e0f1 100644
+index c2cd15036e90081403a94a74590feae4c48ebf0f..145e0f167e0ee4358f090c3fa61a27e5b741d570 100644
 --- a/backends/exllamav3/vision.py
 +++ b/backends/exllamav3/vision.py
 @@ -1,11 +1,19 @@
@@ -1379,7 +1379,7 @@ index c2cd150..145e0f1 100644
  def clear_image_embedding_cache():
      image_embedding_cache.clear()
 diff --git a/common/concurrency.py b/common/concurrency.py
-index 8939432..a99b782 100644
+index 89394328499a9ebfba41f4829e43ffbb2d7aa405..a99b7825f33a9c8ed717fb3b0230fca1e4a32897 100644
 --- a/common/concurrency.py
 +++ b/common/concurrency.py
 @@ -2,7 +2,50 @@
@@ -1443,7 +1443,7 @@ index 8939432..a99b782 100644
          except _StopIteration:
              break
 diff --git a/common/image_util.py b/common/image_util.py
-index 9790cfe..7c6f8f8 100644
+index 9790cfe9c13e129d5edef773e00b525887c5f9fc..7c6f8f87c1584589441a7bcf34c2e3ea4b7e7a3e 100644
 --- a/common/image_util.py
 +++ b/common/image_util.py
 @@ -1,5 +1,6 @@
@@ -1494,8 +1494,37 @@ index 9790cfe..7c6f8f8 100644
 +        return Image.open(io.BytesIO(bytes_image))
 +    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
 +        raise _bad_image() from exc
+diff --git a/common/metrics.py b/common/metrics.py
+index d7857e0cd8b1f391cc0cae3709f0233b901dea0b..f29887f8fa73d473d3cd6785957e4256e71df163 100644
+--- a/common/metrics.py
++++ b/common/metrics.py
+@@ -305,6 +305,24 @@ class MetricsManagerClass:
+                 "Share of prompt pages served from the disk tier",
+                 cache.get("disk_hit_rate") or 0.0,
+             ),
++            ("counter", "ngram_small_lookups_total", "Disk-backed table lookups of at most 256 rows",
++             cache.get("ngram_small_lookups", 0)),
++            ("counter", "ngram_miss_lookups_total", "Small lookups with at least one uncached row",
++             cache.get("ngram_miss_lookups", 0)),
++            ("counter", "ngram_wait_seconds_total", "Foreground wait for small uncached lookups",
++             cache.get("ngram_wait_ms", 0) / 1000),
++            ("gauge", "ngram_max_wait_seconds", "Longest foreground wait for a small lookup",
++             cache.get("ngram_max_wait_ms", 0) / 1000),
++            ("counter", "kv_cache_page_waits_total", "CPU slot evictions waiting for a page write",
++             cache.get("disk_page_waits", 0)),
++            ("counter", "kv_cache_page_wait_seconds_total", "CPU slot eviction wait on disk writes",
++             cache.get("disk_page_wait_ms", 0) / 1000),
++            ("counter", "moe_fixed_swaps_total", "Same-rate expert moves into fixed GPU slots",
++             cache.get("moe_fixed_swaps", 0)),
++            ("counter", "moe_fixed_swap_seconds_total", "Time spent on completed fixed swap batches",
++             cache.get("moe_fixed_ms", 0) / 1000),
++            ("gauge", "moe_fixed_swap_max_seconds", "Longest completed fixed swap batch",
++             cache.get("moe_fixed_max_ms", 0) / 1000),
+         ]
+ 
+         # (name, help, histogram)
 diff --git a/common/model.py b/common/model.py
-index 3609807..5703800 100644
+index 36098073f41d302514690f59fbe6299ae623ab4d..570380031b0a1109a3980190a3962a8372fcf482 100644
 --- a/common/model.py
 +++ b/common/model.py
 @@ -376,16 +376,13 @@ async def load_model(model_path: pathlib.Path, **kwargs):
@@ -1549,7 +1578,7 @@ index 3609807..5703800 100644
 +        error_message = handle_request_error(str(exc), exc_info=False).error.message
 +        raise HTTPException(400, error_message) from exc
 diff --git a/common/multimodal.py b/common/multimodal.py
-index 1554471..39bf92c 100644
+index 155447108b18f452d436d254037e67ef553d8c19..39bf92caec79cebc6ed237a1735bfbfb94b43952 100644
 --- a/common/multimodal.py
 +++ b/common/multimodal.py
 @@ -1,8 +1,13 @@
@@ -1607,7 +1636,7 @@ index 1554471..39bf92c 100644
 +            for url, (embedding, cached) in zip(urls, results)
 +        ]
 diff --git a/common/status_display.py b/common/status_display.py
-index 734dbed..0a63dca 100644
+index 734dbedc357691f8f5f6ac9af29706e9b316f1b8..0a63dcacde4e1e0bed96978e12a5edefc98a2c05 100644
 --- a/common/status_display.py
 +++ b/common/status_display.py
 @@ -49,6 +49,7 @@ class JobStatus:
@@ -1637,7 +1666,7 @@ index 734dbed..0a63dca 100644
          self._changed()
  
 diff --git a/common/templating.py b/common/templating.py
-index 43ad0a4..b7f9adc 100644
+index 43ad0a48e91286a3e12e1fe3391b4a390d569c41..b7f9adc5dac6228f6e449ce9ffd5a3d69cb02c32 100644
 --- a/common/templating.py
 +++ b/common/templating.py
 @@ -16,6 +16,9 @@ from packaging import version
@@ -1681,7 +1710,7 @@ index 43ad0a4..b7f9adc 100644
      def compile(self, template_str: str):
          """Compiles and stores a jinja2 template"""
 diff --git a/docs/02.-Server-options.md b/docs/02.-Server-options.md
-index 20ab175..de50899 100644
+index 20ab1753fcb18c8d4edc3114015b7a79d7f6c21f..de508997bcfb871c38087cb31282766ce6506d89 100644
 --- a/docs/02.-Server-options.md
 +++ b/docs/02.-Server-options.md
 @@ -157,6 +157,8 @@ Note: Sub-block of Mode Options. Same rules apply.
@@ -1694,7 +1723,7 @@ index 20ab175..de50899 100644
  
  | Config Option                  | Type (Default) | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 diff --git a/endpoints/OAI/router.py b/endpoints/OAI/router.py
-index 36ddc2d..4e65a8f 100644
+index 36ddc2d5bd8a97b5875749c887c65377b2f678a4..4e65a8fe2dc6082fdb82d170fe759e02593c1499 100644
 --- a/endpoints/OAI/router.py
 +++ b/endpoints/OAI/router.py
 @@ -109,7 +109,7 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
@@ -1725,7 +1754,7 @@ index 36ddc2d..4e65a8f 100644
                  stream_generate_chat_completion(
                      prompt, mm_embeddings, data, request, model_path, disconnect_handler
 diff --git a/endpoints/OAI/types/tools.py b/endpoints/OAI/types/tools.py
-index 9a8be4f..c206c5b 100644
+index 9a8be4f23170522f83303ce068c8a5bc401b10cd..c206c5b207538c2af9ac2d928c6eb40118b3e344 100644
 --- a/endpoints/OAI/types/tools.py
 +++ b/endpoints/OAI/types/tools.py
 @@ -24,8 +24,8 @@ class Function(BaseModel):
@@ -1746,7 +1775,7 @@ index 9a8be4f..c206c5b 100644
      type: Literal["function"] = "function"
 +    function: NamedToolFunction
 diff --git a/endpoints/OAI/utils/chat_completion.py b/endpoints/OAI/utils/chat_completion.py
-index 2d47e03..01a90fa 100644
+index 2d47e038b5271f80cddf66edad853fcd9a0e4e7d..01a90fa2ed0a7812fcc23aa6baa4ff4b78fed827 100644
 --- a/endpoints/OAI/utils/chat_completion.py
 +++ b/endpoints/OAI/utils/chat_completion.py
 @@ -29,6 +29,15 @@ from common.networking import (
@@ -2096,7 +2125,7 @@ index 2d47e03..01a90fa 100644
              )
              gen_tasks.append(gen_task)
 diff --git a/endpoints/OAI/utils/common_.py b/endpoints/OAI/utils/common_.py
-index 81ca7ca..887d75c 100644
+index 81ca7cad26c5b6390f1603c3eb833abba10aeab5..887d75c6d734636ab0f41bc586f97ab53110c09a 100644
 --- a/endpoints/OAI/utils/common_.py
 +++ b/endpoints/OAI/utils/common_.py
 @@ -94,25 +94,54 @@ def get_timings(
@@ -2162,7 +2191,7 @@ index 81ca7ca..887d75c 100644
          prompt_tokens_per_sec=prompt_tokens_per_sec,
          completion_tokens=completion_tokens,
 diff --git a/endpoints/OAI/utils/completion.py b/endpoints/OAI/utils/completion.py
-index 8a52530..3a04778 100644
+index 8a52530b6a7b5c5c2d08568325a0294784434aa0..3a0477890b88fe8baab19350a821126f7e6c113e 100644
 --- a/endpoints/OAI/utils/completion.py
 +++ b/endpoints/OAI/utils/completion.py
 @@ -65,6 +65,7 @@ def _compose_response(
@@ -2296,7 +2325,7 @@ index 8a52530..3a04778 100644
          xlogger.debug(f"{request_tag(request)} completion finished", {"response": response})
          return response
 diff --git a/endpoints/OAI/utils/stream_parser.py b/endpoints/OAI/utils/stream_parser.py
-index 09808e2..f6630dc 100644
+index 09808e2d0070a715e39d627c77c80d982cd1ead7..f6630dc957270e1aba1ef5055333ede94b286d05 100644
 --- a/endpoints/OAI/utils/stream_parser.py
 +++ b/endpoints/OAI/utils/stream_parser.py
 @@ -163,9 +163,15 @@ class TagStreamParser:
@@ -2319,7 +2348,7 @@ index 09808e2..f6630dc 100644
  
 diff --git a/endpoints/OAI/utils/system_page_align.py b/endpoints/OAI/utils/system_page_align.py
 new file mode 100644
-index 0000000..b7cdd3f
+index 0000000000000000000000000000000000000000..b7cdd3f489e0dad6c5d6dbd16ab1e76b52649dcb
 --- /dev/null
 +++ b/endpoints/OAI/utils/system_page_align.py
 @@ -0,0 +1,328 @@
@@ -2652,7 +2681,7 @@ index 0000000..b7cdd3f
 +    )
 +    return aligned_messages, target_len
 diff --git a/endpoints/OAI/utils/toolcall_formats/common.py b/endpoints/OAI/utils/toolcall_formats/common.py
-index 1ab1b9d..5eb668b 100644
+index 1ab1b9d917de06c6099573d71f98557821672785..5eb668b3db9bcad62e0634948e065a6d8c9ec804 100644
 --- a/endpoints/OAI/utils/toolcall_formats/common.py
 +++ b/endpoints/OAI/utils/toolcall_formats/common.py
 @@ -45,7 +45,7 @@ def param_types_from_tools(tools) -> ParamTypes:
@@ -2704,7 +2733,7 @@ index 1ab1b9d..5eb668b 100644
      """Coerce a raw parameter value string to the appropriate Python type.
  
 diff --git a/endpoints/OAI/utils/toolcall_formats/mistral.py b/endpoints/OAI/utils/toolcall_formats/mistral.py
-index 140bd3f..dd555e6 100644
+index 140bd3f127909e9b9c6c4a815b6ccca7108d3b87..dd555e65c76b21f76644f4d9fd99db9abb62bb0f 100644
 --- a/endpoints/OAI/utils/toolcall_formats/mistral.py
 +++ b/endpoints/OAI/utils/toolcall_formats/mistral.py
 @@ -32,36 +32,45 @@ DETECT = FormatSignature(
@@ -2779,7 +2808,7 @@ index 140bd3f..dd555e6 100644
          f"mistral: Parsed {len(results)} tool calls",
 diff --git a/endpoints/OAI/utils/turn_token_cache.py b/endpoints/OAI/utils/turn_token_cache.py
 new file mode 100644
-index 0000000..52ad6fc
+index 0000000000000000000000000000000000000000..52ad6fcfaf95ced75863aca27e6cf1c099d2453b
 --- /dev/null
 +++ b/endpoints/OAI/utils/turn_token_cache.py
 @@ -0,0 +1,461 @@
@@ -3245,7 +3274,7 @@ index 0000000..52ad6fc
 +
 +    return None
 diff --git a/endpoints/core/router.py b/endpoints/core/router.py
-index 5127e3e..74ef2ba 100644
+index 5127e3ebbdf8e7f4459c3f761f3737efc7b6bbc5..74ef2baf712046bdd3f0dc6c4114efb470a55b83 100644
 --- a/endpoints/core/router.py
 +++ b/endpoints/core/router.py
 @@ -1,9 +1,13 @@
@@ -3593,7 +3622,7 @@ index 5127e3e..74ef2ba 100644
  
  @router.get("/v1/model/embedding/list", dependencies=[Depends(check_api_key)])
 diff --git a/endpoints/core/types/lora.py b/endpoints/core/types/lora.py
-index 8435a8a..da4679f 100644
+index 8435a8a482c06c992e212c4258c839d79cd291af..da4679f2a549aa63635343967413cdfc976071ca 100644
 --- a/endpoints/core/types/lora.py
 +++ b/endpoints/core/types/lora.py
 @@ -41,3 +41,26 @@ class LoraLoadResponse(BaseModel):
@@ -3624,7 +3653,7 @@ index 8435a8a..da4679f 100644
 +    name: Optional[str] = None
 +    scale: float = 1.0
 diff --git a/endpoints/core/types/model.py b/endpoints/core/types/model.py
-index 1e7fe26..461ad09 100644
+index 1e7fe260bda5c571b3fa3723295074a0d0273076..461ad0909b1edfe4d49b0a813a9661457d9e7dd8 100644
 --- a/endpoints/core/types/model.py
 +++ b/endpoints/core/types/model.py
 @@ -8,6 +8,7 @@ from typing import ClassVar, List, Literal, Optional, Union
@@ -3647,7 +3676,7 @@ index 1e7fe26..461ad09 100644
      skip_queue: Optional[bool] = False
      inherit_defaults: Optional[bool] = Field(
 diff --git a/endpoints/core/types/status.py b/endpoints/core/types/status.py
-index 3716e6d..a9e36ca 100644
+index 3716e6d92c8f501ae4dc90097af182e293c371df..a9e36cac05e207b73ea36bc1e24ab39f6de87887 100644
 --- a/endpoints/core/types/status.py
 +++ b/endpoints/core/types/status.py
 @@ -2,6 +2,8 @@ from typing import List, Optional
@@ -3671,7 +3700,7 @@ index 3716e6d..a9e36ca 100644
          default=None, description="The engine's cache statistics, when a model is loaded"
      )
 diff --git a/endpoints/core/utils/lora.py b/endpoints/core/utils/lora.py
-index c8c9cc4..969788b 100644
+index c8c9cc4e5d9e4dd7deff8f64183fde85f776cc46..969788b73dac460bb6b524acb2f15b9497ec10ee 100644
 --- a/endpoints/core/utils/lora.py
 +++ b/endpoints/core/utils/lora.py
 @@ -1,30 +1,90 @@
@@ -3783,7 +3812,7 @@ index c8c9cc4..969788b 100644
 +        for index, name in enumerate(names)
 +    ]
 diff --git a/endpoints/core/utils/model.py b/endpoints/core/utils/model.py
-index 8f09fda..baa02cb 100644
+index 8f09fdad4645b5bd4c860eeb5fe0cb18bb73cc97..baa02cba7783085928e700ab96d1b00d2c095d02 100644
 --- a/endpoints/core/utils/model.py
 +++ b/endpoints/core/utils/model.py
 @@ -271,9 +271,10 @@ SOURCE_USE_AS_DEFAULT = "use_as_default"
@@ -3801,15 +3830,23 @@ index 8f09fda..baa02cb 100644
  # The load options in the order a form shows them. Every option a load request
  # can set, other than the hidden ones, is in one group (tests/test_status_page.py
 diff --git a/endpoints/server.py b/endpoints/server.py
-index ae1d23f..0e4670c 100644
+index ae1d23f6d1ac0ccb500c2fc9a91dd1454e424a11..9df9ba097651a10ddb6e5d4f8ee31acec4ba46fc 100644
 --- a/endpoints/server.py
 +++ b/endpoints/server.py
-@@ -109,6 +109,28 @@ def export_openapi():
+@@ -1,4 +1,5 @@
+ import asyncio
++import builtins
+ import uvicorn
+ from fastapi import FastAPI
+ from fastapi.middleware.cors import CORSMiddleware
+@@ -109,6 +110,30 @@ def export_openapi():
      return app.openapi()
  
  
 +def _is_winloop_closing_error(exc: BaseException) -> bool:
-+    if isinstance(exc, BaseExceptionGroup):
++    # BaseExceptionGroup was added to builtins in Python 3.11. On 3.10
++    # preserve the original error instead of raising during disconnect cleanup.
++    if isinstance(exc, getattr(builtins, "BaseExceptionGroup", ())):
 +        return bool(exc.exceptions) and all(_is_winloop_closing_error(sub) for sub in exc.exceptions)
 +    return isinstance(exc, RuntimeError) and "Cannot call write() when UVStream is closing" in str(exc)
 +
@@ -3833,7 +3870,7 @@ index ae1d23f..0e4670c 100644
  async def start_api(host: str, port: int):
      """Isolated function to start the API server"""
  
-@@ -119,7 +141,7 @@ async def start_api(host: str, port: int):
+@@ -119,7 +144,7 @@ async def start_api(host: str, port: int):
      loop = asyncio.get_running_loop()
  
      uvicorn_config = uvicorn.Config(
@@ -3843,7 +3880,7 @@ index ae1d23f..0e4670c 100644
          port=port,
          log_config=UVICORN_LOG_CONFIG,
 diff --git a/endpoints/ui/static/app.js b/endpoints/ui/static/app.js
-index 4030e44..e6e168b 100644
+index 4030e44d64a8191ed6b816e7c8722ab14f4d6501..e6e168b70bbd8266d53c59f451e3e86d570c27d9 100644
 --- a/endpoints/ui/static/app.js
 +++ b/endpoints/ui/static/app.js
 @@ -94,7 +94,7 @@ function loadLibrary(name) {
@@ -4055,7 +4092,7 @@ index 4030e44..e6e168b 100644
    bindEvents();
  
 diff --git a/endpoints/ui/static/index.html b/endpoints/ui/static/index.html
-index 621f1dc..ee059aa 100644
+index 621f1dc08c6d56a05f1bba990c4987623c82146c..ee059aa71099b9161ce9362d3d606fbd27c4151b 100644
 --- a/endpoints/ui/static/index.html
 +++ b/endpoints/ui/static/index.html
 @@ -34,6 +34,10 @@
@@ -4070,7 +4107,7 @@ index 621f1dc..ee059aa 100644
            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
            <span>Server status</span>
 diff --git a/endpoints/ui/static/shared.js b/endpoints/ui/static/shared.js
-index 1979176..0eff613 100644
+index 197917636c8ac11d67720ac22674589b9cf9c213..0eff6135afa82c78fc701fb55cd86b86b44773d3 100644
 --- a/endpoints/ui/static/shared.js
 +++ b/endpoints/ui/static/shared.js
 @@ -44,7 +44,10 @@ export function remove(key) {
@@ -4086,7 +4123,7 @@ index 1979176..0eff613 100644
  settings.theme = window.tabbyTheme.normalize(settings.theme);
  
 diff --git a/endpoints/ui/static/status.css b/endpoints/ui/static/status.css
-index ba469e4..7a0547a 100644
+index ba469e484afe9bc552d568ef6bae23925fbe893d..7a0547aeefbd564d493052fe30f6f47c8f69c553 100644
 --- a/endpoints/ui/static/status.css
 +++ b/endpoints/ui/static/status.css
 @@ -172,6 +172,82 @@ button.bar-button:hover { border-color: var(--accent); }
@@ -4173,7 +4210,7 @@ index ba469e4..7a0547a 100644
    font-size: 12px;
    text-transform: none;
 diff --git a/endpoints/ui/static/status.html b/endpoints/ui/static/status.html
-index 681bbd4..ee699bc 100644
+index 681bbd4887fecec1a2c7d8e88e1cb793c88fe696..ee699bcf1d5c8f4b5413aa61413fa6c612f7cb06 100644
 --- a/endpoints/ui/static/status.html
 +++ b/endpoints/ui/static/status.html
 @@ -42,6 +42,23 @@
@@ -4201,7 +4238,7 @@ index 681bbd4..ee699bc 100644
          <div class="section-head">
            <h2>Models</h2>
 diff --git a/endpoints/ui/static/status.js b/endpoints/ui/static/status.js
-index 6d12b54..ada5729 100644
+index 6d12b541c83036d2de045cf72bb4d465767f2902..ada572937a6ebd530ef48f49e8f76873e55c4e44 100644
 --- a/endpoints/ui/static/status.js
 +++ b/endpoints/ui/static/status.js
 @@ -49,6 +49,14 @@ const state = {
@@ -4484,7 +4521,7 @@ index 6d12b54..ada5729 100644
      // A selection the filter hides would otherwise beat the typed path
      const filter = $("model-filter").value.trim().toLowerCase();
 diff --git a/endpoints/ui/static/style.css b/endpoints/ui/static/style.css
-index d6b656b..69c8a4d 100644
+index d6b656bb35e93e6df735c2cb6628bdb3496649e6..69c8a4d478bbd349592c8437de8bc3c61052d6d9 100644
 --- a/endpoints/ui/static/style.css
 +++ b/endpoints/ui/static/style.css
 @@ -387,6 +387,11 @@ a.sidebar-item { color: inherit; text-decoration: none; }
@@ -4529,7 +4566,7 @@ index d6b656b..69c8a4d 100644
    white-space: pre-wrap;
    overflow-wrap: anywhere;
 diff --git a/main.py b/main.py
-index b904ec9..6b90555 100644
+index b904ec9493316682eee244de309a8f0b210cdf78..6b90555cc560bb7da3fc98fc4e52d67b4bd84e6d 100644
 --- a/main.py
 +++ b/main.py
 @@ -92,19 +92,20 @@ async def entrypoint_async():
@@ -4569,7 +4606,7 @@ index b904ec9..6b90555 100644
              raise SystemExit(str(exc)) from None
  
 diff --git a/tests/test_disk_cache_config.py b/tests/test_disk_cache_config.py
-index 8187766..fcf76c7 100644
+index 8187766c5692a22798bdea1c3445fba6e558846f..fcf76c7cb416d233817e12c37b3c6dfde71990ad 100644
 --- a/tests/test_disk_cache_config.py
 +++ b/tests/test_disk_cache_config.py
 @@ -51,11 +51,13 @@ def test_write_interval_cannot_be_negative():
@@ -4591,7 +4628,7 @@ index 8187766..fcf76c7 100644
  def test_needs_sysmem_tier(monkeypatch, caplog):
 diff --git a/tests/test_exl3_model_lifecycle.py b/tests/test_exl3_model_lifecycle.py
 new file mode 100644
-index 0000000..9de774b
+index 0000000000000000000000000000000000000000..9de774bbc6d857de38c9823737dc951cebe50ccf
 --- /dev/null
 +++ b/tests/test_exl3_model_lifecycle.py
 @@ -0,0 +1,95 @@
@@ -4692,7 +4729,7 @@ index 0000000..9de774b
 +    asyncio.run(run())
 diff --git a/tests/test_f3_system_page_align.py b/tests/test_f3_system_page_align.py
 new file mode 100644
-index 0000000..7a316b7
+index 0000000000000000000000000000000000000000..7a316b7c60903cc03348f598fb79aa2097983087
 --- /dev/null
 +++ b/tests/test_f3_system_page_align.py
 @@ -0,0 +1,427 @@
@@ -5125,7 +5162,7 @@ index 0000000..7a316b7
 +    unittest.main()
 diff --git a/tests/test_fatal_cuda_recovery.py b/tests/test_fatal_cuda_recovery.py
 new file mode 100644
-index 0000000..9542c2c
+index 0000000000000000000000000000000000000000..9542c2c65b2356deaa2bcaf2f4cd955c8174c106
 --- /dev/null
 +++ b/tests/test_fatal_cuda_recovery.py
 @@ -0,0 +1,88 @@
@@ -5218,7 +5255,7 @@ index 0000000..9542c2c
 +if __name__ == "__main__":
 +    unittest.main()
 diff --git a/tests/test_inline_model_identity.py b/tests/test_inline_model_identity.py
-index 15b41a2..9520f7a 100644
+index 15b41a2a392cb60f746e70d5e483755f48d25e10..9520f7ac84fff398ead7a9d200dcb439f5825a93 100644
 --- a/tests/test_inline_model_identity.py
 +++ b/tests/test_inline_model_identity.py
 @@ -64,10 +64,19 @@ class SymlinkAliasTests(unittest.TestCase):
@@ -5252,7 +5289,7 @@ index 15b41a2..9520f7a 100644
          self.assertTrue(_is_loaded_model("coder"))
 diff --git a/tests/test_lora.py b/tests/test_lora.py
 new file mode 100644
-index 0000000..6aaab39
+index 0000000000000000000000000000000000000000..6aaab3979f23615661dca95fcec849c6e4d22dd5
 --- /dev/null
 +++ b/tests/test_lora.py
 @@ -0,0 +1,600 @@
@@ -5856,8 +5893,38 @@ index 0000000..6aaab39
 +        json=[{"id": 99, "scale": 1.0}],
 +    )
 +    assert bad.status_code == 400
+diff --git a/tests/test_metrics.py b/tests/test_metrics.py
+index a467bcb60378911e39426e14021d3096677b87f5..bd87b2c15b2349ce9c082347e9bfac8282ef5f77 100644
+--- a/tests/test_metrics.py
++++ b/tests/test_metrics.py
+@@ -160,6 +160,25 @@ def test_every_series_exists_without_a_model_or_a_job():
+     assert 'model_name="' not in rendered
+ 
+ 
++def test_small_gather_disk_and_placement_counters():
++    manager = MetricsManagerClass()
++    stats = dict(ngram_small_lookups=19, ngram_miss_lookups=12, ngram_wait_ms=14.25,
++                 ngram_max_wait_ms=4.5, disk_page_waits=2, disk_page_wait_ms=50,
++                 moe_fixed_swaps=24, moe_fixed_ms=42, moe_fixed_max_ms=17)
++    rendered = values(manager.render_prometheus(snapshot(cache=stats)))
++    assert rendered["tabbyapi:ngram_small_lookups_total"] == 19
++    assert rendered["tabbyapi:ngram_miss_lookups_total"] == 12
++    assert rendered["tabbyapi:ngram_wait_seconds_total"] == 0.01425
++    assert rendered["tabbyapi:ngram_max_wait_seconds"] == 0.0045
++    assert rendered["tabbyapi:kv_cache_page_waits_total"] == 2
++    assert rendered["tabbyapi:kv_cache_page_wait_seconds_total"] == 0.05
++    assert rendered["tabbyapi:moe_fixed_swaps_total"] == 24
++    assert rendered["tabbyapi:moe_fixed_swap_seconds_total"] == 0.042
++    assert rendered["tabbyapi:moe_fixed_swap_max_seconds"] == 0.017
++    # Old backends omit these optional keys.
++    assert values(manager.render_prometheus(snapshot()))["tabbyapi:moe_fixed_swaps_total"] == 0
++
++
+ def test_histograms_are_cumulative():
+     manager = MetricsManagerClass()
+     manager.record_finish(finish_chunk(queue_time=0.0, prompt_time=0.1, gen_time=0.1))
 diff --git a/tests/test_port_probe.py b/tests/test_port_probe.py
-index 9683021..0e4141f 100644
+index 9683021fa8172ebc1713b682cde4394345ec2874..0e4141fadb40cfc50a2cae61db02c6882b90abaa 100644
 --- a/tests/test_port_probe.py
 +++ b/tests/test_port_probe.py
 @@ -30,6 +30,10 @@ def test_listener_on_the_same_address_is_reported(free_port):
@@ -5887,7 +5954,7 @@ index 9683021..0e4141f 100644
      assert error is not None and "not a usable address" in error
  
 diff --git a/tests/test_stream_parser.py b/tests/test_stream_parser.py
-index abbe5f7..fb9f0f4 100644
+index abbe5f75fc990e408219df24ea65577469ab3eda..fb9f0f48bb467429b633e483fbc104785b968cdf 100644
 --- a/tests/test_stream_parser.py
 +++ b/tests/test_stream_parser.py
 @@ -117,6 +117,32 @@ class TagStreamParserTests(unittest.TestCase):
@@ -6001,7 +6068,7 @@ index abbe5f7..fb9f0f4 100644
 +        self.assertEqual(calls[0].function.name, "get_weather")
 +        self.assertEqual(calls[0].function.arguments, '{"location": "Paris"}')
 diff --git a/tests/test_template_vars.py b/tests/test_template_vars.py
-index c58dbee..b2c7411 100644
+index c58dbeec59ab6f08a755f60846c50ed313ac70bf..b2c74111c9f9f2bef2ebdbe7321f95b5328d3ffb 100644
 --- a/tests/test_template_vars.py
 +++ b/tests/test_template_vars.py
 @@ -166,6 +166,42 @@ class ResolveTemplateVarsTests(unittest.TestCase):
@@ -6048,7 +6115,7 @@ index c58dbee..b2c7411 100644
  if __name__ == "__main__":
      unittest.main()
 diff --git a/tests/test_timings.py b/tests/test_timings.py
-index b5804c7..506cbf1 100644
+index b5804c71a248265ef119f9882bdec3382877357d..506cbf1b4ec1acf0236ff015ebbe76be713c0e92 100644
 --- a/tests/test_timings.py
 +++ b/tests/test_timings.py
 @@ -1,7 +1,14 @@
@@ -6152,7 +6219,7 @@ index b5804c7..506cbf1 100644
  if __name__ == "__main__":
      unittest.main()
 diff --git a/tests/test_tool_delta_streaming.py b/tests/test_tool_delta_streaming.py
-index 6502879..111b4a8 100644
+index 65028796711de29cfcd0092e21f35e48aed793fc..111b4a818388f6828677033089e46ae185892350 100644
 --- a/tests/test_tool_delta_streaming.py
 +++ b/tests/test_tool_delta_streaming.py
 @@ -46,7 +46,7 @@ def pieces(text, n=5):
@@ -6200,7 +6267,7 @@ index 6502879..111b4a8 100644
          # tool-channel text without any function block: full_tool is
          # non-empty but the streamer produces no fragments, so the
 diff --git a/tests/test_tool_param_types.py b/tests/test_tool_param_types.py
-index 4b35125..c8350f4 100644
+index 4b35125febe5a63d0744df5223f38b1bafe4ed58..c8350f4310e8bd593e88c2ad384cf99ca85a8f56 100644
 --- a/tests/test_tool_param_types.py
 +++ b/tests/test_tool_param_types.py
 @@ -226,6 +226,64 @@ class TypedStreamingTests(unittest.TestCase):
@@ -6269,7 +6336,7 @@ index 4b35125..c8350f4 100644
          content = "2024 report\n- first\n- second\n" + "x" * 200
          text = qwen_call("write_file", [("path", "123"), ("content", content)])
 diff --git a/tests/test_tool_spec_defaults.py b/tests/test_tool_spec_defaults.py
-index a4535ac..cdff1bc 100644
+index a4535ace025bed8d8abe4ded9de5797f0779191b..cdff1bc9fc8013e5d7c7d50331e61aa2ced37bfc 100644
 --- a/tests/test_tool_spec_defaults.py
 +++ b/tests/test_tool_spec_defaults.py
 @@ -28,3 +28,5 @@ def test_tool_without_parameters_is_accepted():
@@ -6279,7 +6346,7 @@ index a4535ac..cdff1bc 100644
 +    # Key order matches OpenAI and mistral-common ("type" before "function")
 +    assert list(dumped[0].keys()) == ["type", "function"]
 diff --git a/tests/test_usage_stats.py b/tests/test_usage_stats.py
-index 0130b4f..d3f16d8 100644
+index 0130b4f1a4b0147419bad09c022cf3c9da710280..d3f16d81298e7580d56a52fa74d2bc9c07b30236 100644
 --- a/tests/test_usage_stats.py
 +++ b/tests/test_usage_stats.py
 @@ -6,6 +6,7 @@ from endpoints.OAI.types.common import (
@@ -6399,7 +6466,7 @@ index 0130b4f..d3f16d8 100644
      def test_draft_and_cache_fields_serialize_under_their_openai_style_names(self):
 diff --git a/tests/test_vision_batch_and_stable_id.py b/tests/test_vision_batch_and_stable_id.py
 new file mode 100644
-index 0000000..56b37f4
+index 0000000000000000000000000000000000000000..56b37f47cc08ea636c42dacd3687ca71c7a7060c
 --- /dev/null
 +++ b/tests/test_vision_batch_and_stable_id.py
 @@ -0,0 +1,691 @@
@@ -7096,7 +7163,7 @@ index 0000000..56b37f4
 +    unittest.main()
 diff --git a/tests/test_vision_load_rollback.py b/tests/test_vision_load_rollback.py
 new file mode 100644
-index 0000000..88c64a7
+index 0000000000000000000000000000000000000000..88c64a764e59e7a6c04411be31442ab24d34977f
 --- /dev/null
 +++ b/tests/test_vision_load_rollback.py
 @@ -0,0 +1,52 @@
@@ -7152,3 +7219,28 @@ index 0000000..88c64a7
 +    assert operations == ["load", "unload"] * attempts
 +    assert not container._vision_loaded
 +    assert stc.release_file.call_count == 2 * attempts
+diff --git a/tests/test_winloop_disconnect_group.py b/tests/test_winloop_disconnect_group.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a047e59bb3dfb698f5d0edcc488d65c9f4b6c37
+--- /dev/null
++++ b/tests/test_winloop_disconnect_group.py
+@@ -0,0 +1,19 @@
++import builtins
++
++import pytest
++
++from endpoints import server
++
++
++def test_plain_disconnect_with_no_builtin_exception_group(monkeypatch):
++    monkeypatch.setattr(server, "builtins", object())
++    assert server._is_winloop_closing_error(RuntimeError("Cannot call write() when UVStream is closing"))
++    assert not server._is_winloop_closing_error(RuntimeError("unrelated failure"))
++
++
++@pytest.mark.skipif(not hasattr(builtins, "BaseExceptionGroup"), reason="requires Python 3.11")
++def test_only_suppress_a_group_of_disconnects():
++    closing = RuntimeError("Cannot call write() when UVStream is closing")
++    group = getattr(builtins, "BaseExceptionGroup")
++    assert server._is_winloop_closing_error(group("disconnect", [closing, group("nested", [closing])]))
++    assert not server._is_winloop_closing_error(group("mixed", [closing, RuntimeError("real failure")]))
