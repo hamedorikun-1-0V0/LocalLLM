@@ -4,12 +4,14 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run_tabby_managed as managed
+from tools.smoke_profile import placement_mode
 
 ROOT = Path(__file__).resolve().parents[1]
 BASES = ("qwen4-dflash-kfc", "qwen4-dflash-kfc-450")
@@ -83,6 +85,18 @@ class ProfileTests(unittest.TestCase):
             env["EXL3_MOE_DECODE_BOOST_SLOTS"] = slots
             managed._consume_local_preset(args, env)
             self.assertEqual(env["EXL3_MOE_DECODE_BOOST_SLOTS"], expected)
+
+    def test_status_matches_loaded_placement_with_and_without_pinned_memory(self):
+        ip = SimpleNamespace()
+        self.assertEqual(placement_mode(ip), "none")
+        ip.moe_cpu_swap_modules = [SimpleNamespace(_split_spares=0)]
+        with patch.dict(os.environ, {"EXL3_MOE_CPU_PROMOTE": "2"}):
+            self.assertEqual(placement_mode(ip), "sweep")
+        ip.moe_cpu_swap_modules[0]._split_spares = 2
+        with self.assertRaises(ValueError):
+            placement_mode(ip)
+        ip.moe_cpu_promote_state = object()
+        self.assertEqual(placement_mode(ip), "promote")
 
     def test_managed_entry_strips_private_switch_before_running_tabby(self):
         args, env = self.command(BASES[1] + "-code")

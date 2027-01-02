@@ -98,6 +98,17 @@ def sample_adapter(model, home):
     return layer.key
 
 
+def placement_mode(infer_params):
+    """A configured promotion count only takes effect when the loader enables spare slots."""
+    modules = getattr(infer_params, "moe_cpu_swap_modules", None) or ()
+    if not modules:
+        return "none"
+    if any(getattr(m, "_split_spares", 0) for m in modules):
+        require(getattr(infer_params, "moe_cpu_promote_state", None) is not None, "Missing promotion state")
+        return "promote"
+    return "sweep"
+
+
 async def exercise(home, run, report):
     import httpx
     from common import auth, model
@@ -149,7 +160,10 @@ async def exercise(home, run, report):
         before = (await query("/v1/status"))["cache"]
         metrics = await query("/metrics")
         after = (await query("/v1/status"))["cache"]
-        promotion = run["env"].get("EXL3_MOE_CPU_PROMOTE") == "2"
+        report["placement"] = placement_mode(model.container.model.config.infer_params)
+        promotion = report["placement"] == "promote"
+        if report["fixed_swap"] != "off":
+            require(promotion, "Code profile did not enable promotion")
         # Disabled tiers do not have a live controller. Their Prometheus counters
         # must still read zero, while active tiers must expose real status values.
         optional = set()
@@ -282,7 +296,7 @@ def worker(home):
     tabby_main.entrypoint()
     require(report.get("metrics_verified") and model.container is None, "Model did not finish and unload")
     saved = list(profiles.glob("*.json"))
-    if run["env"].get("EXL3_MOE_CPU_PROMOTE") == "2":
+    if report["placement"] != "none":
         require(len(saved) == 1, "Expected one saved profile")
         profile = json.loads(saved[0].read_bytes())
         require(
