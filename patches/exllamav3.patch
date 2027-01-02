@@ -58866,7 +58866,7 @@ index af9e571e903df169e553d2dd259e7516718115ea..8042949cb084dcdc7b3bd4a0e577b152
          """Token ids to splice in when the embedding's first emitted row lands at prompt
          position `position`: the whole token_list, or, for aligned embeddings, the suffix that
 diff --git a/exllamav3/tokenizer/tokenizer.py b/exllamav3/tokenizer/tokenizer.py
-index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552decd2ff7 100644
+index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..3db935d98375d8a7f19ec1812379445d0310702b 100644
 --- a/exllamav3/tokenizer/tokenizer.py
 +++ b/exllamav3/tokenizer/tokenizer.py
 @@ -1,5 +1,6 @@
@@ -58876,7 +58876,51 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
  import os, re, threading
  from tokenizers import Tokenizer as HFTokenizer, models
  from ..util import synchronized
-@@ -257,7 +258,7 @@ class Tokenizer:
+@@ -117,8 +118,43 @@ def _parallel_backend():
+                 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+ 
+ 
++class _EncodeGate:
++    """Share one HF backend between callers that require the same special-token mode."""
++
++    def __init__(self):
++        self.admit = threading.Lock()
++        self.idle = threading.Condition()
++        self.active = 0
++
++    def __reduce__(self):
++        # Locks and in-flight calls belong to this process only.
++        return type(self), ()
++
++    @contextmanager
++    def use(self, backend, split_special):
++        # Hold admission while draining the previous mode so a stream of new requests
++        # cannot starve a switch. Finishing calls only need the condition lock.
++        with self.admit, self.idle:
++            if backend.encode_special_tokens != split_special:
++                self.idle.wait_for(lambda: self.active == 0)
++                backend.encode_special_tokens = split_special
++            self.active += 1
++        try:
++            yield
++        finally:
++            with self.idle:
++                self.active -= 1
++                if self.active == 0:
++                    self.idle.notify_all()
++
++
+ class Tokenizer:
+ 
++    @cached_property
++    def _encode_gate(self):
++        # Python 3.12+ can run a cached_property getter concurrently on first use.
++        return self.__dict__.setdefault("_encode_gate", _EncodeGate())
++
+     def __init__(
+         self,
+         config: Config,
+@@ -257,7 +293,7 @@ class Tokenizer:
          # Update EOS token ID in config if tokenizer_config.json disagrees with config.json (no eos_token there:
          # leave config.json alone rather than forcing the id-2 fallback onto it)
          e = get_default_token_id("eos_token", None, None)
@@ -58885,7 +58929,7 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
              if config.eos_token_id != e:
                  config.eos_token_id = e
              if e not in config.eos_token_id_list:
-@@ -265,7 +266,7 @@ class Tokenizer:
+@@ -265,7 +301,7 @@ class Tokenizer:
  
          # Read extra additional bonus EOS tokens from generation_config.json because nothing matters anymore
          ee = self.generation_config_dict.get("eos_token_id")
@@ -58894,7 +58938,7 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
              if not isinstance(ee, list):
                  ee = [ee]
              for e in ee:
-@@ -395,7 +396,7 @@ class Tokenizer:
+@@ -395,7 +431,7 @@ class Tokenizer:
              return []
          first = [group[0] for group in groups]
          with _parallel_backend():
@@ -58903,7 +58947,7 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
          cuts, retry = [None] * len(groups), []
          for j, group in enumerate(groups):
              if encs[3 * j + 1].ids + encs[3 * j + 2].ids == encs[3 * j].ids:
-@@ -404,8 +405,8 @@ class Tokenizer:
+@@ -404,8 +440,8 @@ class Tokenizer:
                  retry.append((j, group[1:]))
          if retry:
              with _parallel_backend():
@@ -58914,7 +58958,7 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
              i = 0
              for j, cands in retry:
                  for k, p in enumerate(cands):
-@@ -426,13 +427,14 @@ class Tokenizer:
+@@ -426,13 +462,14 @@ class Tokenizer:
          """Backend encode of several texts (special-token mode already set on the backend). Long
          texts are cut at pre-token boundaries and everything goes through one batch call with the
          backend's parallelism on, so a single long prompt is spread over the cores; short inputs take
@@ -58931,7 +58975,21 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
          out, i = [], 0
          for g in groups:
              ids = []
-@@ -583,7 +585,9 @@ class Tokenizer:
+@@ -448,7 +485,12 @@ class Tokenizer:
+         # TemplateProcessing step that would prepend BOS regardless of add_bos. The
+         # encode_special_tokens flag instead maps to the backend's split-special-tokens mode,
+         # which encodes special-token strings in the input as plain text when the flag is False
+-        self.tokenizer.encode_special_tokens = not special
++        # A single encode may enter Rust several times and release the GIL each time.
++        # Keep cut checks, any chunk cache accesses and the final batch in one mode.
++        with self._encode_gate.use(self.tokenizer, not special):
++            return self._encode_part_in_mode(text)
++
++    def _encode_part_in_mode(self, text: str) -> list[int]:
+         if not self.unspecial_piece_to_id:
+             return self._encode_texts([text])[0]
+ 
+@@ -583,7 +625,9 @@ class Tokenizer:
              for ids in list_ids:
                  padding_length = max_length - len(ids)
                  padding = torch.full((padding_length,), self.pad_token_id, dtype = torch.long)
@@ -58942,7 +59000,7 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
                  offsets.append(-padding_length)
  
              stacked_ids = torch.stack(padded_ids, dim=0)
-@@ -605,9 +609,11 @@ class Tokenizer:
+@@ -605,9 +649,11 @@ class Tokenizer:
              if add_eos and self.eos_token_id is not None:
                  ids.append(self.eos_token_id)
  
@@ -58957,6 +59015,19 @@ index bab4d9d0d95526c86be9ec9ae93d65c55a8712c2..be4353d7647482573489dee39d5dc552
              if return_offsets:
                  return ids, torch.tensor([0], dtype=torch.int)
              else:
+@@ -740,8 +786,10 @@ class Tokenizer:
+             Tokenized length of text
+         """
+ 
+-        ids = self.tokenizer.encode(text)
+-        return len(ids)
++        # Use the backend's default special-token interpretation and keep its
++        # post-processor (including any BOS/EOS template) as before.
++        with self._encode_gate.use(self.tokenizer, split_special = False):
++            return len(self.tokenizer.encode(text))
+ 
+     # Get ordinals of single-byte tokens
+ 
 diff --git a/exllamav3/util/cuda_flags.py b/exllamav3/util/cuda_flags.py
 index 2376013536f0f92ed802c7b2d053ccd9d47fa530..5bb00fdaf03c10d4ee28583de50e191717dcd726 100644
 --- a/exllamav3/util/cuda_flags.py
@@ -70346,6 +70417,27 @@ index 0000000000000000000000000000000000000000..bfdc493a1b3ec8ddf5aa01b309f3e1d6
 +    with open(os.path.join(directory, "adapter_config.json"), "w", encoding = "utf8") as f:
 +        json.dump(config, f, indent = 2)
 +    return directory
+diff --git a/tests/tokenizer/test_chunking.py b/tests/tokenizer/test_chunking.py
+index 7b184256871861796ecd39f9f19bc7771c06d528..29bf1e38b2ff878e4cdeebc401a855ff7c6ba4fe 100644
+--- a/tests/tokenizer/test_chunking.py
++++ b/tests/tokenizer/test_chunking.py
+@@ -250,13 +250,13 @@ def test_check_batches_the_first_candidate_alone(param, check_batches, monkeypat
+     one check batch per encode"""
+     tok = _make_tok(_make_backend(param))
+     calls = []
+-    encode_batch = tok.tokenizer.encode_batch
++    encode_batch_fast = tok.tokenizer.encode_batch_fast
+ 
+     def counting(batch, *args, **kwargs):
+         calls.append(len(batch))
+-        return encode_batch(batch, *args, **kwargs)
++        return encode_batch_fast(batch, *args, **kwargs)
+ 
+-    monkeypatch.setattr(tok.tokenizer, "encode_batch", counting)
++    monkeypatch.setattr(tok.tokenizer, "encode_batch_fast", counting)
+     tok._verified_cuts(CUT_TEXT, [[RUN_NEWS, RUN_START, RUN_END]])
+     assert calls == check_batches
+ 
 diff --git a/tests/tokenizer/test_config_only_tokens.py b/tests/tokenizer/test_config_only_tokens.py
 index fa2f043c7eaaa254acf1e94d51fc898926240a80..82665d0b8214bb13768d7bc242fff4af6992fccf 100644
 --- a/tests/tokenizer/test_config_only_tokens.py
@@ -79505,6 +79597,130 @@ index 0000000000000000000000000000000000000000..6a015ad8fbb4a59601a92c9c71156b01
 +                        sliding_window = 4, indexer = None)
 +    with pytest.raises(Probe):
 +        bc_dsa.BCDsa(m, SimpleNamespace(slot = 1), SimpleNamespace(ring = ["other", "target"]), None)
+diff --git a/tests/util/test_tokenizer_concurrency.py b/tests/util/test_tokenizer_concurrency.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b787dadce25c83f0af23f94ff0c42207f4e4c77c
+--- /dev/null
++++ b/tests/util/test_tokenizer_concurrency.py
+@@ -0,0 +1,118 @@
++"""Release regression for the backend shared by long-prompt and foreground encodes."""
++import threading
++from concurrent.futures import ThreadPoolExecutor, TimeoutError
++from types import SimpleNamespace
++
++import pytest
++from tokenizers import Tokenizer as HFTokenizer, decoders, models, pre_tokenizers
++
++from exllamav3 import Tokenizer
++from exllamav3.tokenizer.tokenizer import _CHUNK_TARGET_CHARS
++
++pytestmark = pytest.mark.nogpu
++MARKER = "<|control|>"
++
++
++@pytest.fixture
++def shared(tmp_path):
++    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
++    backend = HFTokenizer(models.BPE(vocab = vocab, merges = []))
++    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space = False)
++    backend.decoder = decoders.ByteLevel()
++    backend.add_special_tokens([MARKER])
++    backend.save(str(tmp_path / "tokenizer.json"))
++    return Tokenizer(SimpleNamespace(
++        directory = tmp_path, bos_token_id = None, eos_token_id = None,
++        pad_token_id = None, eos_token_id_list = [],
++    ))
++
++
++def reference(tok, text, special):
++    backend = HFTokenizer.from_file(tok.path_tokenizer_json)
++    backend.encode_special_tokens = not special
++    return backend.encode(text, add_special_tokens = False).ids
++
++
++@pytest.mark.parametrize("special", [False, True])
++def test_mixed_modes_do_not_change_an_inflight_batch(shared, special, monkeypatch):
++    text = (f"text {MARKER} more text\n") * (3 * _CHUNK_TARGET_CHARS // 20)
++    expected = reference(shared, text, special)
++    short = reference(shared, MARKER, not special)
++    entered, resume, started = threading.Event(), threading.Event(), threading.Event()
++    original = shared.tokenizer.encode_batch_fast
++
++    def stop_at_batch(batch, *args, **kwargs):
++        # After validating the cuts and (when present) choosing the cache keys.
++        if any(len(chunk) >= _CHUNK_TARGET_CHARS for chunk in batch):
++            entered.set()
++            assert resume.wait(10)
++        return original(batch, *args, **kwargs)
++
++    def other_mode():
++        started.set()
++        return shared.encode(MARKER, encode_special_tokens = not special)[0].tolist()
++
++    monkeypatch.setattr(shared.tokenizer, "encode_batch_fast", stop_at_batch)
++    with ThreadPoolExecutor(max_workers = 2) as workers:
++        first = workers.submit(shared.encode, text, encode_special_tokens = special)
++        try:
++            assert entered.wait(10)
++            second = workers.submit(other_mode)
++            assert started.wait(10)
++            # An isolated backend may complete immediately. A shared backend must
++            # keep its mode intact until the first call finishes.
++            try:
++                second.result(timeout = 0.2)
++            except TimeoutError:
++                pass
++        finally:
++            resume.set()
++        assert first.result(timeout = 10)[0].tolist() == expected
++        assert second.result(timeout = 10) == short
++
++    # The cached prefix must not carry tokens from the other mode into a later request.
++    for prompt in (text, text + " suffix"):
++        assert shared.encode(prompt, encode_special_tokens = special)[0].tolist() == reference(shared, prompt, special)
++
++
++def test_same_mode_can_overlap(shared, monkeypatch):
++    together = threading.Barrier(2, timeout = 10)
++    original = shared.tokenizer.encode
++
++    def encode(*args, **kwargs):
++        together.wait()
++        return original(*args, **kwargs)
++
++    monkeypatch.setattr(shared.tokenizer, "encode", encode)
++    with ThreadPoolExecutor(max_workers = 2) as workers:
++        calls = [workers.submit(shared.encode, MARKER, encode_special_tokens = True) for _ in range(2)]
++        for result in calls:
++            assert result.result(timeout = 15)[0].tolist() == [shared.tokenizer.token_to_id(MARKER)]
++
++
++def test_failed_encode_allows_mode_switch(shared, monkeypatch):
++    def fail(*args, **kwargs):
++        raise ValueError("simulated backend error")
++
++    with monkeypatch.context() as patch:
++        patch.setattr(shared.tokenizer, "encode", fail)
++        with pytest.raises(ValueError, match = "simulated backend error"):
++            shared.encode(MARKER, encode_special_tokens = False)
++    assert shared.encode(MARKER, encode_special_tokens = True)[0].tolist() == [shared.tokenizer.token_to_id(MARKER)]
++
++
++def test_token_count_is_independent_of_the_last_mode(shared):
++    # Match a fresh backend, including the HF post-processor, on every call.
++    expected = len(HFTokenizer.from_file(shared.path_tokenizer_json).encode(MARKER))
++    assert expected == 1
++    for special in (False, True, False):
++        shared.encode(MARKER, encode_special_tokens = special)
++        assert shared.num_tokens(MARKER) == expected
++
++
++def test_repeated_prompt_distinguishes_both_modes(shared):
++    text = (f"example {MARKER} and more\n") * (_CHUNK_TARGET_CHARS // 7)
++    expect = {special: reference(shared, text, special) for special in (True, False)}
++    assert expect[True] != expect[False]
++    for special in (True, False, True, False):
++        assert shared.encode(text, encode_special_tokens = special)[0].tolist() == expect[special]
 diff --git a/tests/util/test_vram_backing_restore.py b/tests/util/test_vram_backing_restore.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..5ed03635c4a621a8d6345b5009f035fb73d62189

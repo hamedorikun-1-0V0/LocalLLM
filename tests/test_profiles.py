@@ -80,14 +80,20 @@ class ProfileTests(unittest.TestCase):
                 )
 
     def test_boost_setting_respects_explicit_value_and_defaults_when_unset(self):
-        for slots, expected in ((None, "4"), ("", "4"), ("0", "0"), ("2", "2"), ("8", "8"), ("12", "12"), ("bad", "0"), ("-4", "0")):
-            args, env = self.command(BASES[0] + "-code")
-            if slots is None:
-                env.pop("EXL3_MOE_DECODE_BOOST_SLOTS", None)
-            else:
-                env["EXL3_MOE_DECODE_BOOST_SLOTS"] = slots
-            managed._consume_local_preset(args, env)
-            self.assertEqual(env["EXL3_MOE_DECODE_BOOST_SLOTS"], expected)
+        cases = (
+            (None, "4"), ("", "4"), ("  ", "4"), ("0", "0"), ("2", "2"),
+            ("4", "4"), ("8", "8"), ("12", "12"), ("bad", "0"), ("-4", "0"),
+        )
+        for base in BASES:
+            for slots, expected in cases:
+                with self.subTest(profile=base + "-code", slots=slots):
+                    args, env = self.command(base + "-code")
+                    if slots is None:
+                        env.pop("EXL3_MOE_DECODE_BOOST_SLOTS", None)
+                    else:
+                        env["EXL3_MOE_DECODE_BOOST_SLOTS"] = slots
+                    managed._consume_local_preset(args, env)
+                    self.assertEqual(env["EXL3_MOE_DECODE_BOOST_SLOTS"], expected)
 
     def test_status_matches_loaded_placement_with_and_without_pinned_memory(self):
         ip = SimpleNamespace()

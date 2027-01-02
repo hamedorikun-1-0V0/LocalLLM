@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "project": "hamedorikun-1-0V0/LocalLLM",
-  "version": "0.3.9",
+  "version": "0.3.9.1",
   "channel": "release",
-  "source_tag": "v0.3.9",
+  "source_tag": "v0.3.9.1",
   "target": {
     "python": "3.12",
     "platform": "win_amd64",
@@ -17,11 +17,11 @@
       "base": "e900f844f13616e818d686e6703232f64e9fdde9",
       "fork": "https://github.com/hamedorikun-1-0V0/exllamav3.git",
       "branch": "localllm",
-      "tag": "localllm-v0.3.9",
-      "revision": "a45b43b3fa4ec493f32bb2443f50556a22419d87",
-      "tree": "c030bf525405c325a630591a02b20bef2dfb2f60",
+      "tag": "localllm-v0.3.9.1",
+      "revision": "96655924651f3d37c62c1c158b7445997887a516",
+      "tree": "86fe7da94c1e3d7270ec528a575edc4cb07444f8",
       "patch": "patches/exllamav3.patch",
-      "patch_sha256": "a028dc4b0192c841e5ca5c9bda5ae6c6addbe9117c555ce7c6dff189ddb46855"
+      "patch_sha256": "e3d83052360f00b7ce456229c218d478175beaf209bb03e20f037b79efa45343"
     },
     "tabbyAPI": {
       "upstream": "https://github.com/theroyallab/tabbyAPI.git",
@@ -29,7 +29,7 @@
       "base": "9c601088440e225979cc217473a767878beb024b",
       "fork": "https://github.com/hamedorikun-1-0V0/tabbyAPI.git",
       "branch": "localllm",
-      "tag": "localllm-v0.3.9",
+      "tag": "localllm-v0.3.9.1",
       "revision": "8c4a56f9b84cf5fffbf749a01a29a44076708de5",
       "tree": "5e39ff08231811b40399a1ff62b0c5d1daeae0d1",
       "patch": "patches/tabbyAPI.patch",
@@ -38,22 +38,22 @@
   },
   "assets": [
     {
-      "name": "exllamav3-1.7.1+localllm039.cu130.torch2.11.0-cp312-cp312-win_amd64.whl",
-      "bytes": 82690072,
-      "sha256": "2742ec3fa18dbae162a2394b765ce88f62c3d29c459a2bbe16dd4759c738f3ff",
-      "url": "https://github.com/hamedorikun-1-0V0/LocalLLM/releases/download/v0.3.9/exllamav3-1.7.1%2Blocalllm039.cu130.torch2.11.0-cp312-cp312-win_amd64.whl"
+      "name": "exllamav3-1.7.1+localllm0391.cu130.torch2.11.0-cp312-cp312-win_amd64.whl",
+      "bytes": 82690635,
+      "sha256": "d1cb2a6e7e09ba6d606bb1b3d9c3f09bdfd2ac24bd17268ecf4a765c92c5817c",
+      "url": "https://github.com/hamedorikun-1-0V0/LocalLLM/releases/download/v0.3.9.1/exllamav3-1.7.1%2Blocalllm0391.cu130.torch2.11.0-cp312-cp312-win_amd64.whl"
     },
     {
       "name": "Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw.zip",
       "bytes": 423214103,
       "sha256": "d1296e213ec5b70cd6fabc16d11e5a4c5b8840cba86e4728bb1213d7170aaeb5",
-      "url": "https://github.com/hamedorikun-1-0V0/LocalLLM/releases/download/v0.3.9/Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw.zip"
+      "url": "https://github.com/hamedorikun-1-0V0/LocalLLM/releases/download/v0.3.9.1/Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw.zip"
     },
     {
       "name": "Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip",
       "bytes": 67361232,
       "sha256": "5ae02f8133a205771fb8376d3834035708a0f55cbcd6f9fa3736574729e293ca",
-      "url": "https://github.com/hamedorikun-1-0V0/LocalLLM/releases/download/v0.3.9/Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip"
+      "url": "https://github.com/hamedorikun-1-0V0/LocalLLM/releases/download/v0.3.9.1/Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip"
     }
   ]
 }

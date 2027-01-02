@@ -4,12 +4,12 @@ LocalLLM 管理配置模板、启动器、版本清单和安装工具。ExLlamaV
 
 ## 从哪里看改动
 
-| 仓库 | 官方开发线 | 已发布源码 | 相对 v0.3.8.4 差异 |
+| 仓库 | 官方开发线 | 已发布源码 | v0.3.9.1 热修范围 |
 |---|---|---|---|
-| ExLlamaV3 | [dev](https://github.com/turboderp-org/exllamav3/tree/dev) | [localllm](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) | [v0.3.8.4...v0.3.9](https://github.com/hamedorikun-1-0V0/exllamav3/compare/localllm-v0.3.8.4...localllm-v0.3.9) |
-| TabbyAPI | [main](https://github.com/theroyallab/tabbyAPI/tree/main) | [localllm](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm) | [v0.3.8.4...v0.3.9](https://github.com/hamedorikun-1-0V0/tabbyAPI/compare/localllm-v0.3.8.4...localllm-v0.3.9) |
+| ExLlamaV3 | [dev](https://github.com/turboderp-org/exllamav3/tree/dev) | [localllm](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) | [v0.3.9...v0.3.9.1](https://github.com/hamedorikun-1-0V0/exllamav3/compare/localllm-v0.3.9...localllm-v0.3.9.1) |
+| TabbyAPI | [main](https://github.com/theroyallab/tabbyAPI/tree/main) | [localllm](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm) | [沿用 v0.3.9 的同一提交](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm-v0.3.9.1) |
 
-主仓版本用 `v0.3.9`，两个 Fork 的对应标签用 `localllm-v0.3.9`。独立实验从 `localllm` 开分支，测试通过后才考虑合并。向本项目贡献改动时，请把 PR 的目标设为相应 Fork 的 `localllm`。
+主仓版本用 `v0.3.9.1`，两个 Fork 的对应标签用 `localllm-v0.3.9.1`。独立实验从 `localllm` 开分支，测试通过后才考虑合并。向本项目贡献改动时，请把 PR 的目标设为相应 Fork 的 `localllm`。
 
 [早期源码索引](source-history.json) 记录 v0.1.0 到 v0.3.8.4 的 16 个公开版本。重建时逐个读取主仓原标签的 setup.ps1 与二进制补丁，按当时的官方基底重放，保留原标签指向的内容和历史顺序。两份有效源码相同的相邻版本可以共用一个提交，每个版本仍有标签。历史索引中的提交粒度为已发布版本。新的功能分支保留逐项提交。
 
@@ -61,7 +61,7 @@ python tools/upstream.py --fetch --out tmp/upstream-review.json
 
 ### 在推进稳定分支前验收
 
-三个仓库都检出 `release/v0.3.9`，两个组件放在主仓的 `src` 下。组件分支要包含各自稳定分支的全部提交。用 `--rc` 可先构建可安装的候选包。此时清单的 `channel` 为 `candidate`，不占用正式标签，也不假设分支已公开。每次重试选用新的输出路径。
+以下以尚未发布的 0.3.10 为例。三个仓库都检出 `release/v0.3.10`，两个组件放在主仓的 `src` 下。组件分支必须包含各自稳定线的全部历史，仅移植相同内容不会建立 Git 祖先关系。可先用 `git -C src/exllamav3 merge-base --is-ancestor localllm HEAD` 检查引擎，对 TabbyAPI 做同样检查。两个命令都应返回 0。使用 `--rc` 时清单标为 `candidate`，不占用正式标签。每次重试选用新的输出路径。
 
 如已备有 Unbound 和 65K 提案头，可以在同一个 PowerShell 会话中先指定下列路径。这样隔离环境里的真实分词器、系统提示词对齐、特殊 token 和提案头测试可以读取模型。只安装了引擎和接口时，报告会逐项注明缺失的测试资产。
 
@@ -76,14 +76,14 @@ $env:EXL3_DRAFT_PROPOSAL_HEAD = Join-Path $models 'Qwen4-35B-A3B-ProposalHead-65
 
 ```powershell
 python -m unittest discover -s tests
-python tools/release.py candidate --version 0.3.9 --rc --out tmp/rc039 --apply
-python tools/release.py verify --lint --artifacts tmp/rc039/artifacts
+python tools/release.py candidate --version 0.3.10 --rc --out tmp/rc0310 --apply
+python tools/release.py verify --lint --artifacts tmp/rc0310/artifacts
 ```
 
-核对回归结果、跳过项和补丁内容，按[试用指南](rc-0.3.9.md)调用 `tools/smoke_profile.py`。该脚本可直接接收 `tmp/rc039/artifacts` 下的 Wheel。审核并提交主仓变更后执行打包。
+核对回归结果、跳过项和补丁内容，按[试用指南](rc-0.3.9.md)调用 `tools/smoke_profile.py`。该脚本可直接接收 `tmp/rc0310/artifacts` 下的 Wheel。审核并提交主仓变更后执行打包。
 
 ```powershell
-python tools/pack_candidate.py --candidate tmp/rc039 --out tmp/LocalLLM-v0.3.9-rc1-win-x64.zip
+python tools/pack_candidate.py --candidate tmp/rc0310 --out tmp/LocalLLM-v0.3.10-rc1-win-x64.zip
 ```
 
 包中只写入主仓提交的文件、锁定的三个构建资产、主仓提交号和文件校验值。解压后在新的短目录执行 `setup.ps1` 和 `setup.ps1 -CheckOnly`。另外用空目录检查 `-Source Patch` 路径。正式发布前，把已验收的两个组件提交推进至对应 `localllm`，使用相同版本号和同一个 Wheel 重新执行不带 `--rc` 的候选命令。核对正式清单、安装入口和说明文档后再创建公开标签。
@@ -96,16 +96,16 @@ python tools/pack_candidate.py --candidate tmp/rc039 --out tmp/LocalLLM-v0.3.9-r
 
 ```powershell
 python -m unittest discover -s tests -p test_maintenance.py
-python tools/release.py candidate --version 0.3.9 --out tmp/release-039
+python tools/release.py candidate --version 0.3.10 --out tmp/release-0310
 ```
 
 1. 验证提交、上游基底和暂存状态，按提交生成两份带二进制差异的补丁，并在全新索引重放。
 2. 对源码运行 AST 重复定义和 Ruff 未定义名称检查。历史审计不追溯修改旧版本。新候选必须通过检查。
 3. 在临时目录从 Git 对象构建 Python 3.12、torch 2.11.0+cu130 的 Windows Wheel，包含 sm_86、sm_89、sm_120 及前向 PTX。工具检查 CUDA 载荷和内核资源。已有按该步骤构建的候选可用 `--wheel` 传入。
-4. 在隔离进程中加载解包后的 Wheel，验证来源并运行引擎及 TabbyAPI 测试。具备固定专家交换功能的候选还会运行混合位宽专项。核对报告里的跳过项，必要时补齐机器或模型再测。
+4. 在隔离进程里从 Wheel 导入引擎，运行引擎、分词器、TabbyAPI 和混合位宽回归。核对跳过项。另可使用 [CPU 并发复测工具](../tools/check_tokenizer_concurrency.py) 与本地 Qwen 分词器，交错验证长短请求、两种特殊标记模式和重复请求的完整 token 序列，具体命令见[档位指南](rc-0.3.9.md#并发分词复测)。
 5. 检查候选目录下的 `versions.json`、`patches`、`artifacts`、`tests/report.json`、`checks.json` 与 `SHA256SUMS.txt`。在独立的主仓发版分支使用 `--apply` 可以写回清单及补丁，或自行复制这三个文件。补丁按字节生成，无需经过 PowerShell 重定向。
 
-如果编译已结束但封装失败，保留本机可信的临时目录。可用 `python tools/build_wheel.py --version 0.3.8.5 --repo src/exllamav3 --work tmp/w --resume <构建时打印的六位目录名> --out tmp/rebuilt` 恢复。脚本会逐文件核对同一个提交的输入，然后复用已有编译产物。重新生成的 Wheel 仍需传入 `candidate --wheel` 完成回归。报告中 `passed`、`skipped` 统计顶层用例，`subtests` 单独记录 pytest 的子测试。
+如果编译已结束但封装失败，保留本机可信的临时目录。可用 `python tools/build_wheel.py --version 0.3.10 --repo src/exllamav3 --work tmp/w --resume <构建时打印的六位目录名> --out tmp/rebuilt` 恢复。脚本会逐文件核对同一个提交的输入，然后复用已有编译产物。重新生成的 Wheel 仍需传入 `candidate --wheel` 完成回归。报告中 `passed`、`skipped` 统计顶层用例，`subtests` 单独记录 pytest 的子测试。
 
 仅准备功能分支时，使用 `--preview feature/kfc --version 0.3.8.4+kfc.1`。预览允许额外加 `--source-only` 只准备源码与补丁，此结果不能当作已验收的二进制发布。正式版本的清单先记录校验过的 Wheel，若附带单独分发的模型或草稿资产，发布前另行确认对应版本和摘要。
 

@@ -621,7 +621,7 @@ models:
   "qwen4-dflash-kfc-code":
     <<: *kfc350
     name: "KFC v2 3.50 代码档 (256K + DFlash2 · BOOST 4 槽)"
-    description: "与 3.50 日常档共用权重。启用多行验证和生成中的锁页专家对换，按会话单独保存热度；env 中显式设为 BOOST 4 槽（4070 Ti 12GB 回放综合 +1.57% 且多约 250 MiB 空闲显存），直接修改本档 EXL3_MOE_DECODE_BOOST_SLOTS 即可生效。适合较长代码，聊天可切回原档。"
+    description: "与 3.50 日常档共用权重，独立保存会话热度。启用多行验证和生成中的锁页专家对换，BOOST 默认每层最多 4 槽。4070 Ti 12 GB 两轮固定回放比日常档快 1.57%，段末最低 CUDA 空闲显存多约 250 MiB。可在本档调整 EXL3_MOE_DECODE_BOOST_SLOTS。"
     aliases: ["qwen4-kfc-code"]
     env:
       - "PYTHONUTF8=1"
@@ -740,7 +740,7 @@ models:
   "qwen4-dflash-kfc-450-code":
     <<: *kfc450
     name: "KFC v2 4.50 代码 / 高显存余量档 (256K + DFlash2 · BOOST 4 槽)"
-    description: "与 4.50 日常档共用权重。启用多行验证、生成中锁页专家对换与独立会话热度；默认 EXL3_MOE_DECODE_BOOST_SLOTS=4 以保留高显存余量（4070 Ti 12GB 比日常 12 槽档多 ~496 MiB 空闲显存，综合速度约 -2.1%）。若显存宽裕追求提速，直接把本档 EXL3_MOE_DECODE_BOOST_SLOTS 改为 8 即可生效（1 小时 1,400 任务压测综合 +1.6%，最低空闲显存 255.5 MiB）。"
+    description: "与 4.50 日常档共用权重，独立保存会话热度。默认 BOOST 4 槽。4070 Ti 12 GB 两轮固定回放比日常档慢约 2.1%，段末最低 CUDA 空闲显存多约 496 MiB。设 EXL3_MOE_DECODE_BOOST_SLOTS=8 后，固定回放比日常档快 1.60%。另一次 8 槽单档长测完成 1,400 个任务，整卡最低空闲显存 255.5 MiB。"
     aliases: ["qwen4-kfc-450-code"]
     env:
       - "PYTHONUTF8=1"

@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-ENGINE = """tests/util tests/cache tests/generator tests/modules/moe tests/modules/embedding tests/modules/draft
+ENGINE = """tests/util tests/tokenizer tests/cache tests/generator tests/modules/moe tests/modules/embedding tests/modules/draft
 tests/moe_cpu/test_promote_step.py tests/moe_cpu/test_swap_candidates.py
 tests/moe_cpu/test_swap_sweep_inference_mode.py tests/moe_cpu/test_split_defer_guard.py
 tests/moe_cpu/test_stream_layout.py tests/moe_cpu/test_pinned_arena_windows.py
