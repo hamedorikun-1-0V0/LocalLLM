@@ -1,6 +1,6 @@
 # LocalLLM
 
-> **LocalLLM v0.3.9 候选版**。Unbound 与 KFC 共用同一个 Windows Wheel 和同一个托盘。原来的 10 个档位保留，新增两个可选的 KFC 代码档。正式发行版仍为 v0.3.8.4。可先看[试用与回退](docs/rc-0.3.9.md)、[版本清单](versions.json)、[历史版本](docs/source-history.json)和[维护手册](docs/maintenance.md)。
+> **LocalLLM v0.3.9 正式版**：Unbound 4.22 与 EXL3-KFC 共用同一份三架构 Windows Wheel、TabbyAPI 与托盘；原有 10 个日常档行为保持不变，新增 2 个可选 KFC 代码档，并正式切换至源码 Fork + [versions.json](versions.json) 可复现维护体系。详见 [v0.3.9 指南](docs/rc-0.3.9.md)、[特性说明](FEATURES.md)、[历史版本](docs/source-history.json) 和 [维护手册](docs/maintenance.md)。
 
 在 12GB 显卡 + 32GB 内存的 Windows 电脑上本地运行 Qwen4-35B-A3B（MoE）的一套改造：
 
@@ -51,16 +51,18 @@ warm_start_prompts.json     前缀预热内容
 | ExLlamaV3 | [`e900f844`](https://github.com/turboderp-org/exllamav3/commit/e900f844f13616e818d686e6703232f64e9fdde9)（dev 分支，v1.7.1 之后；已挑选合入至上游 `v1.7.6+dev` 截至 2026-12-29 的多项无损核心核、CUDA Graph 运行期 LoRA 与优化） |
 | TabbyAPI | [`9c601088`](https://github.com/theroyallab/tabbyAPI/commit/9c601088440e225979cc217473a767878beb024b)（main 分支，并挑选合入截至 2026-12-29 的运行期 LoRA 热替换、思考块 WebUI 与工具流修复） |
 
-上表是补丁基底。候选包在 `dist` 附带两个 Git bundle，完整提交号和文件树见清单。公开的 [ExLlamaV3 维护分支](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) 和 [TabbyAPI 维护分支](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm) 仍用于正式版。
+上表是补丁基底。本版对应公开源码分支 [ExLlamaV3 `localllm`](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm)（标签 `localllm-v0.3.9`）与 [TabbyAPI `localllm`](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm)（标签 `localllm-v0.3.9`），完整提交号、Git 文件树与补丁 SHA-256 见 [versions.json](versions.json)。
 
 ## 安装
 
 需要：Windows 10/11、NVIDIA 显卡（RTX 30 / 40 / 50 系，驱动支持 CUDA 13）、Python 3.12、Git、[llama-swap](https://github.com/mostlygeek/llama-swap)（`scoop install llama-swap`，或者把 `llama-swap.exe` 放到本目录）。
 
 ```powershell
-# 1. 把候选包解压到独立短目录，在有 setup.ps1 的目录中运行
-# 默认校验并读取 dist 里的两个 Git bundle 和 Wheel。安装依赖仍需网络或本地包缓存。
-# 若要复用已有的整个模型目录，第一个命令可改为 .\setup.ps1 -ModelsPath D:\LocalLLM\models
+# 1. 克隆本仓库到短路径（例如 D:\LocalLLM），按 versions.json 检出并核验源码
+# 默认从公开源码 Fork 检出 localllm-v0.3.9 并核对提交/文件树；如需从官方基底重放补丁可加 -Source Patch
+# 若要复用已有的模型目录，可改为 .\setup.ps1 -ModelsPath D:\LocalLLM\models
+git clone https://github.com/hamedorikun-1-0V0/LocalLLM.git D:\LocalLLM
+cd D:\LocalLLM
 .\setup.ps1
 .\setup.ps1 -CheckOnly
 
@@ -70,18 +72,31 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install triton-windows
 .\.venv\Scripts\python -m pip install -r src\exllamav3\requirements.txt
 
-# 3. 所有档位安装同一个候选版 Wheel
-.\.venv\Scripts\python -m pip install --no-deps .\dist\exllamav3-1.7.1+localllm039.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
+# 3. 从 Releases v0.3.9 下载并安装三架构预编译 Wheel（Unbound 与 KFC 全部档位共用）
+.\.venv\Scripts\python -m pip install --no-deps .\exllamav3-1.7.1+localllm039.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
 
 # 4. 安装 TabbyAPI
 .\.venv\Scripts\python -m pip install -e src\tabbyAPI
 ```
 
-第 4 步使用普通安装即可。`[cu13]` 等额外依赖可能覆盖本项目的引擎。候选包面向 Windows x64、Python 3.12、PyTorch 2.11.0+cu130，含 `sm_86`、`sm_89`、`sm_120` 和前向 PTX。升级请在新目录中验证引擎和接口，再迁移个人配置。新功能及兼容性说明见[候选版指南](docs/rc-0.3.9.md)。
+第 4 步使用普通安装即可。`[cu13]` 等额外依赖可能覆盖本项目的引擎。预编译包在 [Releases v0.3.9](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.9)，面向 Windows x64、Python 3.12、PyTorch 2.11.0+cu130，包含 `sm_86`、`sm_89`、`sm_120` 与前向 PTX。新功能、代码档取舍与回退说明见 [v0.3.9 指南](docs/rc-0.3.9.md)。
+
+### v0.3.9 主要更新
+
+- **公共稳定性与真实缺陷修复（全部档位生效）**：
+  - **慢盘磁盘 KV 写回优化**：空闲写回受待写页上限约束，淘汰 CPU 页时改为只等待对应单页并优先置顶（不越过 `flush`/`stop` 与同名删除屏障，Windows 下等待期间自动临时恢复普通 I/O 优先级，写线程异常退出不再死等）；
+  - **DFlash2 线程局部录图与重试**：改用线程局部 CUDA Graph 捕获，仅对可识别的捕获失效切新流重试，真实异常/OOM/粘性错误直接透传（可用 `EXL3_DFLASH2_CAPTURE_MODE=global` 回退）；
+  - **5 项真实代码缺陷修复与静态门禁**：删除 `VariantSafetensorsCollection.commit_deferred_load()` 重复定义遮蔽、修复 Windows `_Win32SharedView` 不可字节写问题、修复 `bc_dsa.py` 变量先用后赋与 `vendor/fla/l2norm.py` 缺失类包装、修复 TabbyAPI `endpoints/server.py` 在 Python 3.10 下缺少 `BaseExceptionGroup`，并将 AST 重名扫描与 `ruff F821,F822` 写入发版校验工具；
+  - **可观测性补齐**：ExLlamaV3 与 TabbyAPI `/v1/status`、`/metrics` 新增 9 项监控指标，覆盖磁盘页等待、小批量 n-gram 查表等待与固定专家对换耗时。
+- **EXL3-KFC 混 K 进阶特性与 2 个可选代码档（默认关闭，日常 10 档零改动）**：
+  - 新增 `mul1` 混 K 多行验证 CUDA 核（`EXL3_MOE_MIXED_GEMV_MIN_ROWS`，已消除 SM86/SM120 栈溢出）、短提示分组融合预填（`EXL3_MOE_MIXED_PREFILL_ROWS`）、等位宽固定 GPU 专家原地事务对换（`EXL3_MOE_FIXED_SWAP` + 原生 C++ `exl3_moe_fixed_exchange` 双缓冲可回滚事务）、每层 GPU 专家 MiB 预算（`EXL3_MOE_GPU_EXPERT_MIB`）、自动 BOOST 额外显存余量（`EXL3_MOE_DECODE_BOOST_EXTRA_MB`）以及可选整场会话热度统计（`EXL3_EXPERT_STATS_MODE=session`，默认保持 `ema`）；所有改变浮点舍入的实验开关仅在启用时进入磁盘缓存指纹，日常路径缓存格式不变；
+  - 新增 `qwen4-dflash-kfc-code`（3.50 代码档，4 槽 BOOST 回放综合 `+1.57%` 且多 ~250 MiB 空闲显存）与 `qwen4-dflash-kfc-450-code`（4.50 代码 / 高显存余量档，显式设为 BOOST 4 槽，多 ~496 MiB 空闲显存、综合约 `-2.1%`，直接在 YAML 改为 `8` 槽即可生效，1 小时 1,400 任务压测综合 `+1.6%` / 最低空闲 `255.5 MiB`）；启动器不再静默截断 YAML 里显式填写的 BOOST 上限。
+- **公开源码 Fork 与可复现发版工具链**：正式切换至 `hamedorikun-1-0V0/exllamav3` 与 `hamedorikun-1-0V0/tabbyAPI` 双源码 Fork（均保留完整官方 Git 历史与 17 个 `localllm-v*` 历史标签），配合 `versions.json`、`setup.ps1` 和 `tools/{release,upstream,build_wheel,test_wheel,smoke_profile}.py` 支持一键检出核验与补丁重放。
+- **从 `v0.3.8.4` 升级**：覆盖安装 `v0.3.9` 三架构 Wheel 并更新 `src\tabbyAPI` 至 `localllm-v0.3.9`（或重打本版 `patches\tabbyAPI.patch`）；草稿模型 `DFlash2-CN-V3` 与 65K 提案头 v2 无变动，无需重复下载。
 
 ### 历史记录 · v0.3.8.4
 
-以下内容保留 v0.3.8.4 当时的升级路径。安装本次候选版请使用上文的 `localllm039` Wheel。
+以下内容保留 v0.3.8.4 当时的更新说明。安装当前正式版请使用上文的 `localllm039` Wheel。
 
 - 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系（`sm_86 / sm_89 / sm_120+PTX`）。**v0.3.8.4 双区选择性 MoE 锁页、混 K 动态槽零磁盘借还与 16K 弹性大预填（纯 Python 更新，复用已验 `v0.3.8.1` 三架构 `.pyd`，`tabbyAPI` 无变动）**：
   - **双区选择性 MoE 锁页与精确下游规划器（消除 `4.50bpw` 尾部锁页盲区）**：`model.py` 在 header 预扫描阶段记录各层精确尺寸，`moe_cpu_host.py` 拆分热锁页区（`arena`）与冷分页区（`cold_arena`），优先锁页所有可换入动态专家，剩余预算再整层回填不可换入专家。`4.50bpw` 8 槽档在 256K（11 GiB 帽）下可换入专家从 `5,693/6,307`（L37–L39 3 层盲区）升至 **`6,307/6,307`（100% 覆盖、40/40 全层 `BOOST-03`、总锁页反降 `258 MiB` 至 `11,006 MiB`）**，512K（8 GiB 帽）盲区层从 `12 → 0`；常规 `DFlash2` 解码提速 **`+4.34%`**（`85.34 → 89.04 T/s`），4 对 8 进程严格逐字节等价核验 `816/816` 哈希全 `0.00000000`；
@@ -112,8 +127,8 @@ py -3.12 -m venv .venv
   - 可选逐专家混 K 轻量高敏版（`qwen4-dflash-kfc` / `qwen4-dflash-kfc-lora` / `qwen4-dflash-kfc-450`）：
     - 日常主力推荐 [`spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw`](https://huggingface.co/spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw)（同样兼容原 [`v1-3.50bpw`](https://huggingface.co/spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw)；不含共享 `ngram_embedding.safetensors` 仅约 `17.10 GiB`，同盘可硬链接复用已有 `ngram_embedding.safetensors` 省 `19.37 GiB`；支持在 `qwen4-dflash-kfc-lora` 档毫秒级热插拔社区 PEFT 3D 路由专家投影 LoRA，如 `OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA`、`nchapman/Qwen4-35B-A3B-Heretic-LoRA`）
     - 高精度可选 [`spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-4.50bpw`](https://huggingface.co/spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-4.50bpw)（对应 `qwen4-dflash-kfc-450`，同盘硬链接复用 `ngram_embedding.safetensors` 仅约 `20.84 GiB`，`v0.3.8.3` 起自动启用 `EXL3_MOE_MIXED_DYN_MAX_K=auto` 与 8 槽省内存配置，`v0.3.8.4` 补齐全 40 层双区选择性锁页与 Vision 读图零磁盘微借）
-- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw`（推荐），在 [Releases v0.3.8.4](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.8.4)（与 v0.3.4～v0.3.8.3 文件一致）下载。它在 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 中文蒸馏版（V2）的基础上，进一步使用精确 $-\nabla E[L]$ 损失（`e2e_tv`）端到端精炼并量化为 EXL3 5.0bpw（Apache-2.0，压缩包内含详细改动说明），14 题未见 OOD 对称 ABBA 4/4 全胜 V2，中文接受长度再涨 `+5.18%`；如需沿用旧版 `V2` 仍可从 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 获取
-- 独立 65K 4-bit 草稿提案头 v2（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.8.4](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.8.4)（与 v0.3.2～v0.3.8.3 文件一致）下载 `Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip` 解压覆盖到 `models\` 目录。v2 在中英高频词表基础上强制补齐了 Qwen4 分词器全部 33 个特殊与控制符（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
+- 草稿模型：`Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw`（推荐），在 [Releases v0.3.9](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.9)（与 v0.3.4～v0.3.8.4 文件一致）下载。它在 [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) 中文蒸馏版（V2）的基础上，进一步使用精确 $-\nabla E[L]$ 损失（`e2e_tv`）端到端精炼并量化为 EXL3 5.0bpw（Apache-2.0，压缩包内含详细改动说明），14 题未见 OOD 对称 ABBA 4/4 全胜 V2，中文接受长度再涨 `+5.18%`；如需沿用旧版 `V2` 仍可从 [Releases v0.1.0](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.1.0) 获取
+- 独立 65K 4-bit 草稿提案头 v2（推荐，可选无损加速）：`Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors`（仅 `64.63 MiB`），在 [Releases v0.3.9](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.9)（与 v0.3.2～v0.3.8.4 文件一致）下载 `Qwen4-35B-A3B-ProposalHead-65K-4bpw-v2.zip` 解压覆盖到 `models\` 目录。v2 在中英高频词表基础上强制补齐了 Qwen4 分词器全部 33 个特殊与控制符（`<tool_call>`、`</tool_call>`、`<tool_response>`、`</tool_response>`、`<|fim_*|>` 等），仅用于草稿候选生成，验证仍走原完整 248K `lm_head`，保持 100% 严格无损；若未放入该文件，引擎会自动平滑回退到原 `lm_head`
 
 将模型目录与提案头文件放到 `models\` 下。若改用其他模型或自行二次压制的轻量化模型（见 `FEATURES.md` 中的保浅压深 `LOD-K3` 思路），修改 `llama-swap.yaml` 中的 `useModelName`、`--cpu-moe-split-experts` 与 `src\tabbyAPI\config.yml` 中的 `model_name` 即可。
 

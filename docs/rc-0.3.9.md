@@ -1,6 +1,6 @@
-# LocalLLM v0.3.9 候选版试用指南
+# LocalLLM v0.3.9 发行说明与档位指南
 
-这份候选包给 Unbound 4.22、KFC v2 3.50 和 KFC v2 4.50 提供同一套 Windows 引擎、TabbyAPI 和托盘。使用原模型 ID 会沿用原来的档位。两个新 ID 适合对照测试长代码任务。
+本版为 Unbound 4.22、KFC v2 3.50 和 KFC v2 4.50 提供同一套 Windows 引擎、TabbyAPI 和托盘。使用原模型 ID 会沿用原来的 10 个日常档位，两个新代码档 ID 用于长代码场景及显存余量取舍。
 
 ## 选择档位
 
@@ -37,12 +37,12 @@
 
 ## 安装、升级和回退
 
-1. 保留原安装目录。在单独的短路径解压候选包，建议目录名不带空格。按 [README](../README.md#安装) 安装。初次运行 `setup.ps1` 会核验 `dist` 中两个 Git bundle 和一个 Wheel，再还原两份源码。Git bundle 只包含各自候选分支可追溯的历史。版本清单不引用未创建的正式标签。
-2. 准备 Python 3.12、PyTorch 2.11.0+cu130、其余 Python 依赖、llama-swap 和所需模型。首次安装可运行 `.\setup.ps1 -ModelsPath D:\LocalLLM\models` 复用 v0.3.8.4 的模型、DFlash2 CN V3 与 65K 提案头。新生成的 `src\tabbyAPI\config.yml` 和 `llama-swap.yaml` 会一起更新模型、草稿和提案头路径。缓存、日志和热度仍在新目录中。
+1. 保留原安装目录。在单独的短路径克隆仓库（`git clone https://github.com/hamedorikun-1-0V0/LocalLLM.git`），建议目录名不带空格，按 [README](../README.md#安装) 运行 `.\setup.ps1` 与 `.\setup.ps1 -CheckOnly`。正式版默认从公开 Fork 检出并核验 `localllm-v0.3.9`；如需从官方基底重放补丁可传 `-Source Patch`。
+2. 准备 Python 3.12、PyTorch 2.11.0+cu130、其余 Python 依赖、llama-swap、从 [Releases v0.3.9](https://github.com/hamedorikun-1-0V0/LocalLLM/releases/tag/v0.3.9) 下载的三架构 Wheel 及所需模型。首次安装可运行 `.\setup.ps1 -ModelsPath D:\LocalLLM\models` 复用 v0.3.8.4 的模型、DFlash2 CN V3 与 65K 提案头。新生成的 `src\tabbyAPI\config.yml` 和 `llama-swap.yaml` 会一起更新模型、草稿和提案头路径。缓存、日志和热度仍在新目录中。
 3. 使用 `llama-swap.exe -config llama-swap.yaml -validate` 检查配置，完整新模板应报告 12 个模型。安装器会跳过已有 YAML。沿用旧配置时，可对照模板补上两个锚点及代码档并重启托盘。缺少对应模型 ID 时，托盘会隐藏该选项。
-4. 试用前先退出旧托盘并让旧后端释放显存。两个版本使用同一个托盘互斥锁和本机代理端口。需要回退时退出候选版，再从原目录启动。旧版引擎、接口与配置保留为一套，避免跨版本混用。
+4. 切换前先退出旧托盘并让旧后端释放显存。两个版本使用同一个托盘互斥锁和本机代理端口。需要回退时退出新版本，再从原目录启动。旧版引擎、接口与配置保留为一套，避免跨版本混用。
 
-候选包不包含模型、个人档案、密钥、驱动、llama-swap 或 Python 依赖。使用源码分支且没有本地 bundle 时，默认安装会从官方仓库取得补丁基底并重放补丁。维护者可以查看[分支与构建流程](maintenance.md)。
+本仓库不包含模型、个人档案、密钥、驱动、llama-swap 或 Python 依赖。离线候选包的 Git bundle 仅用于发布前验收，正式版默认直接从公开 Fork 校验检出。维护者可以查看[分支与构建流程](maintenance.md)。
 
 ## 复核一份模型配置
 
@@ -55,7 +55,7 @@ $wheel = (Get-ChildItem -LiteralPath .\dist -Filter *.whl).FullName
 
 验收使用仓库模板。为隔离当前环境，关闭后台预热请求，将磁盘缓存预算限制为 1 GiB，开启指标和鉴权，并把热度最小保存间隔设为 1 步。首轮结果在输出目录下的 `report.json`，其中包括实际模型、上下文配置、引擎与扩展摘要、生成长度、命中数量、对换次数和最长对换时间。重载检查可以用 `--seed` 指向上一轮对应的单份热度 JSON。加载长上下文配置只表明成功分配并执行了测试请求，不能据此推断全窗口填满时的性能。
 
-## 候选版复核记录
+## 发版验收记录
 
 测试机为 Windows x64、RTX 4070 Ti 12 GB、32 GB 内存，使用 Python 3.12 和 PyTorch 2.11.0+cu130。以下结果来自同一个 Wheel。可在 [versions.json](../versions.json) 核对完整 SHA-256。
 

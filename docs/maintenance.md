@@ -4,18 +4,18 @@ LocalLLM 管理配置模板、启动器、版本清单和安装工具。ExLlamaV
 
 ## 从哪里看改动
 
-| 仓库 | 官方开发线 | 已发布源码 | KFC 试验 |
+| 仓库 | 官方开发线 | 已发布源码 | 相对 v0.3.8.4 差异 |
 |---|---|---|---|
-| ExLlamaV3 | [dev](https://github.com/turboderp-org/exllamav3/tree/dev) | [localllm](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) | [与 v0.3.8.4 比较](https://github.com/hamedorikun-1-0V0/exllamav3/compare/localllm-v0.3.8.4...feature/kfc) |
-| TabbyAPI | [main](https://github.com/theroyallab/tabbyAPI/tree/main) | [localllm](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm) | [与 v0.3.8.4 比较](https://github.com/hamedorikun-1-0V0/tabbyAPI/compare/localllm-v0.3.8.4...feature/kfc) |
+| ExLlamaV3 | [dev](https://github.com/turboderp-org/exllamav3/tree/dev) | [localllm](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) | [v0.3.8.4...v0.3.9](https://github.com/hamedorikun-1-0V0/exllamav3/compare/localllm-v0.3.8.4...localllm-v0.3.9) |
+| TabbyAPI | [main](https://github.com/theroyallab/tabbyAPI/tree/main) | [localllm](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm) | [v0.3.8.4...v0.3.9](https://github.com/hamedorikun-1-0V0/tabbyAPI/compare/localllm-v0.3.8.4...localllm-v0.3.9) |
 
-主仓版本用 `v0.3.8.4`，两个 Fork 的对应标签用 `localllm-v0.3.8.4`。独立实验从 `localllm` 开分支，测试通过后才考虑合并。向本项目贡献改动时，请把 PR 的目标设为相应 Fork 的 `localllm`。
+主仓版本用 `v0.3.9`，两个 Fork 的对应标签用 `localllm-v0.3.9`。独立实验从 `localllm` 开分支，测试通过后才考虑合并。向本项目贡献改动时，请把 PR 的目标设为相应 Fork 的 `localllm`。
 
 [早期源码索引](source-history.json) 记录 v0.1.0 到 v0.3.8.4 的 16 个公开版本。重建时逐个读取主仓原标签的 setup.ps1 与二进制补丁，按当时的官方基底重放，保留原标签指向的内容和历史顺序。两份有效源码相同的相邻版本可以共用一个提交，每个版本仍有标签。历史索引中的提交粒度为已发布版本。新的功能分支保留逐项提交。
 
 ## 安装和核验
 
-v0.3.9 的[候选包](rc-0.3.9.md)带有 `dist` 目录。默认安装优先核对本地两个 Git bundle 和 Wheel，再从 bundle 检出锁定的提交。此时使用 `bundle`、`origin`、`fork` 分别表示本地快照、官方仓库、维护者的 Fork。没有 bundle 的候选版源码包默认使用补丁重建。正式版继续默认从 Fork 安装。下文的 `--history` 和 `--remote` 用于具有对应标签和远端引用的维护仓库，未推送的候选版应使用本地核验。
+正式版默认从公开 Fork 检出并核验 `localllm-v<版本>` 标签。发版前构建的离线候选包带有 `dist` 目录，默认安装优先核对本地两个 Git bundle 和 Wheel，再从 bundle 检出锁定的提交；没有 bundle 的候选版源码包默认使用补丁重建。下文的 `--history` 和 `--remote` 用于具有对应标签和远端引用的维护仓库，未推送的候选版应使用本地核验。
 
 从项目根目录运行 PowerShell。普通安装使用 Git 和 PowerShell 5.1 或以上版本。维护命令使用 Python 3.12 和支持 `git merge-tree --write-tree` 的 Git。以下命令均按默认的 `src` 路径演示。维护者使用独立工作树时可传 `--sources`，指定同时包含 `exllamav3`、`tabbyAPI` 两个子目录的路径。
 
