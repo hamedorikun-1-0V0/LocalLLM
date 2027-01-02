@@ -141,9 +141,7 @@ async def exercise(home, run, report):
         cached = usage[-1]["prompt_tokens_details"]["cached_tokens"]
         require(cached > 0, "Repeated prompt missed cache")
         code = "<|im_start|>user\nWrite a complete Python streaming CSV reader and tests. Support newlines inside quotes, escaped quotes, partial UTF-8 chunks and delimiters.<|im_end|>\n<|im_start|>assistant\n<think>"
-        reply = await query(
-            "/v1/completions", dict(normal, prompt=code, min_tokens=768, max_tokens=768, ban_eos_token=True)
-        )
+        reply = await query("/v1/completions", dict(normal, prompt=code, min_tokens=768, max_tokens=768))
         require(
             reply["choices"] and reply["usage"]["completion_tokens"] == 768, "Truncated long generation"
         )

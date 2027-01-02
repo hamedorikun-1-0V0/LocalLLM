@@ -63,6 +63,17 @@ python tools/upstream.py --fetch --out tmp/upstream-review.json
 
 三个仓库都检出 `release/v0.3.9`，两个组件放在主仓的 `src` 下。组件分支要包含各自稳定分支的全部提交。用 `--rc` 可先构建可安装的候选包。此时清单的 `channel` 为 `candidate`，不占用正式标签，也不假设分支已公开。每次重试选用新的输出路径。
 
+如已备有 Unbound 和 65K 提案头，可以在同一个 PowerShell 会话中先指定下列路径。这样隔离环境里的真实分词器、系统提示词对齐、特殊 token 和提案头测试可以读取模型。只安装了引擎和接口时，报告会逐项注明缺失的测试资产。
+
+```powershell
+$models = (Resolve-Path -LiteralPath .\models).Path
+$env:EXL3_TEST_MODEL_DIR = Join-Path $models 'Qwen4-35B-N20B-A3B-Unbound-v1.4-EXL3-SC-4.22bpw-H8-V8-NG8'
+$env:EXL3_TEST_TOKENIZER_CONFIG = Join-Path $env:EXL3_TEST_MODEL_DIR 'tokenizer_config.json'
+$env:EXL3_DRAFT_PROPOSAL_HEAD = Join-Path $models 'Qwen4-35B-A3B-ProposalHead-65K-4bpw.safetensors'
+```
+
+先运行主仓测试，再生成清单、补丁、Wheel、两个 Git bundle 和验收报告。
+
 ```powershell
 python -m unittest discover -s tests
 python tools/release.py candidate --version 0.3.9 --rc --out tmp/rc039 --apply
