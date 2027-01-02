@@ -1,5 +1,7 @@
 # 特性说明
 
+v0.3.9 候选版沿用同一套引擎和接口。磁盘 KV 写回、DFlash2 捕获和延迟加载修复对原有档位生效。新增的两个[代码档](docs/rc-0.3.9.md)显式启用会话热度、多行验证和锁页区固定专家对换。已有配置默认继续使用 EMA。
+
 这里列出补丁里加入了哪些功能、分别用哪个环境变量开关，以及在作者机器上的实测效果。
 
 - **现役测试机器**：Windows 10、RTX 4070 Ti 12GB（PCIe 4.0 x16）、i5-14600KF（14 核 20 线程，AVX2 + AVX-VNNI）、32GB DDR4、NVMe SSD（注：`v0.1.0` / `v0.2.0` 早期各专项数字测于升级前的 `i5-12400F` + `PCIe 4.0 x4` 平台；`v0.3.0` 新增项与正常 `T=1.0` 综合成绩测于现役平台）
@@ -133,7 +135,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `LocalLLM_Tray.ps1` + `本地LLM开关.vbs` | 系统托盘程序：托管 llama-swap（v0.3.5.1 默认追加 `-watch-config` 修改 yaml 自动热重载），平时 0 显存，按需加载、10 分钟闲置卸载；右键切换档位（**v0.3.8.3 新增 `KFC v2 3.50` / `KFC v2 4.50` / `KFC v2 3.50 + LoRA` 三快捷入口**）、卸载、暂停自动加载、一键直达活跃 TabbyAPI 状态监控页（`/ui/status.html`）、开机自启。v0.3.0 移除了 WinForms 定时器中 4 处 `.GetNewClosure()` 改为 `Tag` / `-Context` 传参，根治后台轮询偶发 `$script:State` 丢失导致 `property 'BusyAction' cannot be found` .NET 崩溃弹窗的问题 |
-| `llama-swap.example.yaml` | 10 个公开可运行档位：7 个基于 4.22bpw 主模型（`qwen4-256k`、`qwen4-dflash`、`qwen4-dflash-512k`、`qwen4-dflash-lite`、`qwen4-lite`、`qwen4-eco`、`qwen4-mini`）+ 3 个 `EXL3-KFC` 混 K 档（`qwen4-dflash-kfc`、`qwen4-dflash-kfc-lora` 在 `v0.3.8.4` 启用零磁盘动态槽 `EXL3_PREFILL_ELASTIC_JUMBO=1`，8 槽省内存高精度档 `qwen4-dflash-kfc-450` 保持 `0` 并支持 Vision 零磁盘微借） |
+| `llama-swap.example.yaml` | 12 个档位。7 个基于 4.22bpw 主模型（`qwen4-256k`、`qwen4-dflash`、`qwen4-dflash-512k`、`qwen4-dflash-lite`、`qwen4-lite`、`qwen4-eco`、`qwen4-mini`）+ 3 个 `EXL3-KFC` 混 K 档（`qwen4-dflash-kfc`、`qwen4-dflash-kfc-lora` 在 `v0.3.8.4` 启用零磁盘动态槽 `EXL3_PREFILL_ELASTIC_JUMBO=1`，8 槽省内存高精度档 `qwen4-dflash-kfc-450` 保持 `0` 并支持 Vision 零磁盘微借），另有 `qwen4-dflash-kfc-code` 与 `qwen4-dflash-kfc-450-code` 两个代码档 |
 | `run_tabby_managed.py` | 启动前豁免 Windows 电源节流（EcoQoS）、按实时可用内存自动护航锁页上限；空闲后按 `warm_start_prompts.json` 静音预热前缀缓存 |
 | `stop_tabby_graceful.py` | 停机前先调用卸载接口，确保专家热度档案安全落盘 |
 | `build_exllamav3.ps1` | Windows 本地编译脚本（含过长路径检测提示） |

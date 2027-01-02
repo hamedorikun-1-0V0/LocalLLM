@@ -15,6 +15,8 @@ LocalLLM 管理配置模板、启动器、版本清单和安装工具。ExLlamaV
 
 ## 安装和核验
 
+v0.3.9 的[候选包](rc-0.3.9.md)带有 `dist` 目录。默认安装优先核对本地两个 Git bundle 和 Wheel，再从 bundle 检出锁定的提交。此时使用 `bundle`、`origin`、`fork` 分别表示本地快照、官方仓库、维护者的 Fork。没有 bundle 的候选版源码包默认使用补丁重建。正式版继续默认从 Fork 安装。下文的 `--history` 和 `--remote` 用于具有对应标签和远端引用的维护仓库，未推送的候选版应使用本地核验。
+
 从项目根目录运行 PowerShell。普通安装使用 Git 和 PowerShell 5.1 或以上版本。维护命令使用 Python 3.12 和支持 `git merge-tree --write-tree` 的 Git。以下命令均按默认的 `src` 路径演示。维护者使用独立工作树时可传 `--sources`，指定同时包含 `exllamav3`、`tabbyAPI` 两个子目录的路径。
 
 ```powershell
@@ -57,13 +59,33 @@ python tools/upstream.py --fetch --out tmp/upstream-review.json
 
 ## 准备候选版
 
+### 在推进稳定分支前验收
+
+三个仓库都检出 `release/v0.3.9`，两个组件放在主仓的 `src` 下。组件分支要包含各自稳定分支的全部提交。用 `--rc` 可先构建可安装的候选包。此时清单的 `channel` 为 `candidate`，不占用正式标签，也不假设分支已公开。每次重试选用新的输出路径。
+
+```powershell
+python -m unittest discover -s tests
+python tools/release.py candidate --version 0.3.9 --rc --out tmp/rc039 --apply
+python tools/release.py verify --lint --artifacts tmp/rc039/artifacts
+```
+
+核对回归结果、跳过项和补丁内容，按[试用指南](rc-0.3.9.md)调用 `tools/smoke_profile.py`。该脚本可直接接收 `tmp/rc039/artifacts` 下的 Wheel。审核并提交主仓变更后执行打包。
+
+```powershell
+python tools/pack_candidate.py --candidate tmp/rc039 --out tmp/LocalLLM-v0.3.9-rc1-win-x64.zip
+```
+
+包中只写入主仓提交的文件、锁定的三个构建资产、主仓提交号和文件校验值。解压后在新的短目录执行 `setup.ps1` 和 `setup.ps1 -CheckOnly`。另外用空目录检查 `-Source Patch` 路径。正式发布前，把已验收的两个组件提交推进至对应 `localllm`，使用相同版本号和同一个 Wheel 重新执行不带 `--rc` 的候选命令。核对正式清单、安装入口和说明文档后再创建公开标签。
+
+### 正式版清单
+
 使用独立的发版工作树，先让两份组件都位于已审查的候选提交。正式候选要求两个组件的本地 `localllm` 指向它们。工作树里的配置、未跟踪文件和已安装包不会被混入构建。Windows 构建环境沿用项目主文档，另需 pytest、Ruff、httpx、zstandard 及两个组件的测试依赖。可设置 `VCVARS64`、`CUDA_HOME`、`CLANG_CL` 指向本机工具链。建议使用较短的编译目录。
 
 以下用尚未发布的版本号演示。命令不会推送、创建标签或发布 GitHub Release。
 
 ```powershell
 python -m unittest discover -s tests -p test_maintenance.py
-python tools/release.py candidate --version 0.3.8.5 --out tmp/rc-0385
+python tools/release.py candidate --version 0.3.9 --out tmp/release-039
 ```
 
 1. 验证提交、上游基底和暂存状态，按提交生成两份带二进制差异的补丁，并在全新索引重放。

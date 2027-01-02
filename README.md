@@ -1,6 +1,6 @@
 # LocalLLM
 
-> 本分支提供 LocalLLM 的源码维护流程，锁定的正式版仍是 v0.3.8.4。新安装默认取两个 Fork 的指定提交。查看[版本清单](versions.json)、[16 个历史版本](docs/source-history.json)和[维护手册](docs/maintenance.md)。
+> **LocalLLM v0.3.9 候选版**。Unbound 与 KFC 共用同一个 Windows Wheel 和同一个托盘。原来的 10 个档位保留，新增两个可选的 KFC 代码档。正式发行版仍为 v0.3.8.4。可先看[试用与回退](docs/rc-0.3.9.md)、[版本清单](versions.json)、[历史版本](docs/source-history.json)和[维护手册](docs/maintenance.md)。
 
 在 12GB 显卡 + 32GB 内存的 Windows 电脑上本地运行 Qwen4-35B-A3B（MoE）的一套改造：
 
@@ -34,7 +34,8 @@ setup.ps1                   按清单安装并生成配置，可选上游加补�
 tools/release.py            校验版本、生成差异和验收候选版
 tools/upstream.py           按需检查上游更新与冲突
 build_exllamav3.ps1         编译 ExLlamaV3
-llama-swap.example.yaml     llama-swap 配置模板（10 个公开可运行档位，含 3 个 EXL3-KFC 混 K 档）
+llama-swap.example.yaml     12 个档位，含 3 个原有 KFC 档和 2 个可选代码档
+tools/smoke_profile.py      使用锁定的 Wheel 在独立进程内验证指定档位
 tabby_config.example.yml    TabbyAPI 配置模板
 LocalLLM_Tray.ps1           托盘程序
 本地LLM开关.vbs              无窗口启动托盘
@@ -50,17 +51,15 @@ warm_start_prompts.json     前缀预热内容
 | ExLlamaV3 | [`e900f844`](https://github.com/turboderp-org/exllamav3/commit/e900f844f13616e818d686e6703232f64e9fdde9)（dev 分支，v1.7.1 之后；已挑选合入至上游 `v1.7.6+dev` 截至 2026-12-29 的多项无损核心核、CUDA Graph 运行期 LoRA 与优化） |
 | TabbyAPI | [`9c601088`](https://github.com/theroyallab/tabbyAPI/commit/9c601088440e225979cc217473a767878beb024b)（main 分支，并挑选合入截至 2026-12-29 的运行期 LoRA 热替换、思考块 WebUI 与工具流修复） |
 
-上表是补丁基底。完整源码可直接浏览 [ExLlamaV3 维护分支](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) 和 [TabbyAPI 维护分支](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm)。默认安装固定到清单中的完整提交号，分支前进后仍可复现该版本。补丁方式请使用清单内指定的官方基底。
+上表是补丁基底。候选包在 `dist` 附带两个 Git bundle，完整提交号和文件树见清单。公开的 [ExLlamaV3 维护分支](https://github.com/hamedorikun-1-0V0/exllamav3/tree/localllm) 和 [TabbyAPI 维护分支](https://github.com/hamedorikun-1-0V0/tabbyAPI/tree/localllm) 仍用于正式版。
 
 ## 安装
 
 需要：Windows 10/11、NVIDIA 显卡（RTX 30 / 40 / 50 系，驱动支持 CUDA 13）、Python 3.12、Git、[llama-swap](https://github.com/mostlygeek/llama-swap)（`scoop install llama-swap`，或者把 `llama-swap.exe` 放到本目录）。
 
 ```powershell
-git clone -b maintenance/source-branches https://github.com/hamedorikun-1-0V0/LocalLLM.git
-cd LocalLLM
-
-# 1. 从 Fork 获取锁定的源码并生成配置。需要从官方基底还原时，首装可改用 .\setup.ps1 -Source Patch
+# 1. 把候选包解压到独立短目录，在有 setup.ps1 的目录中运行
+# 默认校验并读取 dist 里的两个 Git bundle 和 Wheel。安装依赖仍需网络或本地包缓存。
 .\setup.ps1
 .\setup.ps1 -CheckOnly
 
@@ -70,12 +69,18 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python -m pip install triton-windows
 .\.venv\Scripts\python -m pip install -r src\exllamav3\requirements.txt
 
-# 3. 安装打过补丁的 ExLlamaV3：从 Releases 下载最新版预编译包
-.\.venv\Scripts\python -m pip install --no-deps --force-reinstall exllamav3-1.7.1+localllm0384.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
+# 3. 所有档位安装同一个候选版 Wheel
+.\.venv\Scripts\python -m pip install --no-deps .\dist\exllamav3-1.7.1+localllm039.cu130.torch2.11.0-cp312-cp312-win_amd64.whl
 
 # 4. 安装 TabbyAPI
 .\.venv\Scripts\python -m pip install -e src\tabbyAPI
 ```
+
+第 4 步使用普通安装即可。`[cu13]` 等额外依赖可能覆盖本项目的引擎。候选包面向 Windows x64、Python 3.12、PyTorch 2.11.0+cu130，含 `sm_86`、`sm_89`、`sm_120` 和前向 PTX。升级请在新目录中验证引擎和接口，再迁移个人配置。新功能及兼容性说明见[候选版指南](docs/rc-0.3.9.md)。
+
+### 历史记录 · v0.3.8.4
+
+以下内容保留 v0.3.8.4 当时的升级路径。安装本次候选版请使用上文的 `localllm039` Wheel。
 
 - 预编译包在 [Releases](https://github.com/hamedorikun-1-0V0/LocalLLM/releases) 页面，适用于 Python 3.12 + torch 2.11.0 (cu130)，支持 RTX 30 / 40 / 50 系（`sm_86 / sm_89 / sm_120+PTX`）。**v0.3.8.4 双区选择性 MoE 锁页、混 K 动态槽零磁盘借还与 16K 弹性大预填（纯 Python 更新，复用已验 `v0.3.8.1` 三架构 `.pyd`，`tabbyAPI` 无变动）**：
   - **双区选择性 MoE 锁页与精确下游规划器（消除 `4.50bpw` 尾部锁页盲区）**：`model.py` 在 header 预扫描阶段记录各层精确尺寸，`moe_cpu_host.py` 拆分热锁页区（`arena`）与冷分页区（`cold_arena`），优先锁页所有可换入动态专家，剩余预算再整层回填不可换入专家。`4.50bpw` 8 槽档在 256K（11 GiB 帽）下可换入专家从 `5,693/6,307`（L37–L39 3 层盲区）升至 **`6,307/6,307`（100% 覆盖、40/40 全层 `BOOST-03`、总锁页反降 `258 MiB` 至 `11,006 MiB`）**，512K（8 GiB 帽）盲区层从 `12 → 0`；常规 `DFlash2` 解码提速 **`+4.34%`**（`85.34 → 89.04 T/s`），4 对 8 进程严格逐字节等价核验 `816/816` 哈希全 `0.00000000`；
@@ -85,7 +90,6 @@ py -3.12 -m venv .venv
   - **从 `v0.3.8.2` / `v0.3.8.1` / `v0.3.8` 升级**：覆盖安装 `v0.3.8.4` wheel，并在 `src\tabbyAPI` 还原至 `9c601088` 后**务必重打本版 `patches\tabbyAPI.patch`**（补齐 v0.3.8.3 的并发安全锁、断连线程屏障、视觉塔回滚与坏图 400 处理）；
   - **从 `v0.3.7` 及更早版本升级**：除上述步骤外，重打 `patches\tabbyAPI.patch` 一并修复 `v0.3.7` HTTP 500 故障；从 `v0.3.6` 及更早升级建议高速锁页档加 `EXL3_MOE_PROMOTE_MAX_BUDGET=16`，从 `v0.3.5.1` 及更早升级需将 `src\tabbyAPI\config.yml` 中 `sysmem_recurrent_cache` 与 `sysmem_multimodal_cache` 扩至 `1024`。
   - 此前 `v0.3.8.1`～`v0.3.8.3` 的全部修复与优化均完整包含在本版中。
-- 第 4 步装 TabbyAPI 时**不要**带 `[cu13]` 之类的 extra，否则会装上官方的 ExLlamaV3，覆盖掉补丁版本。
 
 ### 自己编译（可选）
 
@@ -115,6 +119,8 @@ py -3.12 -m venv .venv
 ## 使用
 
 双击 `本地LLM开关.vbs`，右下角出现托盘图标。
+
+日常使用继续选原来的档位。处理长代码时，可以在托盘里选 **KFC v2 3.50 代码档** 或 **KFC v2 4.50 代码档**。客户端对应的模型 ID 为 `qwen4-dflash-kfc-code` 和 `qwen4-dflash-kfc-450-code`。
 
 - OpenAI 兼容接口：`http://127.0.0.1:5000/v1`，模型名填 `qwen4-dflash`、`qwen4-dflash-512k`、`qwen4-256k` 等（见 `llama-swap.yaml`）
 - 第一次请求会自动加载模型（二三十秒），10 分钟没有请求自动卸载
