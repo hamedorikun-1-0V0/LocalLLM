@@ -41,7 +41,33 @@ def load_lock(root=ROOT):
     require(
         obj["schema"] == 1 and set(obj["sources"]) == set(COMPONENTS), "Invalid sources in versions.json"
     )
-    require(obj["channel"] in ("release", "preview"), "Unsupported channel")
+    require(obj["channel"] in ("release", "candidate", "preview"), "Unsupported channel")
+    if obj["channel"] == "candidate":
+        require(
+            re.fullmatch(r"\d+(?:\.\d+){2,3}", obj["version"]) and obj["source_tag"] is None,
+            "An untagged candidate needs a numeric version",
+        )
+        wheels = [asset for asset in obj["assets"] if asset["name"].endswith(".whl")]
+        require(len(wheels) == 1, "A candidate must pin exactly one wheel")
+        wheel = wheels[0]
+        require(
+            len(obj["assets"]) == 3
+            and {a["name"] for a in obj["assets"]}
+            == {wheel["name"], "exllamav3.bundle", "tabbyAPI.bundle"},
+            "Expected both candidate source bundles and the wheel",
+        )
+        for asset in obj["assets"]:
+            require(
+                re.fullmatch("[a-f0-9]{64}", asset["sha256"])
+                and type(asset["bytes"]) is int
+                and asset["bytes"] > 0,
+                "Invalid candidate asset",
+            )
+        require(
+            re.fullmatch(r"exllamav3-[A-Za-z0-9+._-]+-cp312-cp312-win_amd64\.whl", wheel["name"])
+            and ("+localllm" + obj["version"].replace(".", "") + ".cu130.torch2.11.0-") in wheel["name"],
+            "Invalid candidate wheel",
+        )
     for name, (owner, branch) in COMPONENTS.items():
         r = obj["sources"][name]
         require(
@@ -65,7 +91,9 @@ def load_lock(root=ROOT):
                 "Tag/version mismatch",
             )
         else:
-            require(r["tag"] is None, "Unreleased previews must not claim release tags")
+            require(r["tag"] is None, "Unreleased components must not claim release tags")
+            if obj["channel"] == "candidate":
+                require(r["branch"] == "release/v" + obj["version"], "Candidate branch/version mismatch")
     return obj
 
 

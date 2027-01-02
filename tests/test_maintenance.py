@@ -6,11 +6,20 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from build_wheel import with_fla_notice
-from release import changes, duplicate_defs, patch_bytes, verify_record
+from release import (
+    candidate_bundle,
+    changes,
+    check_bundle,
+    duplicate_defs,
+    patch_bytes,
+    source_pair,
+    verify_record,
+)
 from source_lib import ROOT, digest, git, load_lock, materialize, replay, rev, tree
 from test_wheel import result_counts
 from upstream import review
@@ -114,8 +123,91 @@ class SourceFixture(unittest.TestCase):
         with self.assertRaises(ValueError):
             changes(opts)
 
+    def test_candidate_precedes_tags_and_keeps_stable_refs(self):
+        api = self.path / "tabbyAPI"
+        git(self.path, "clone", "--quiet", str(self.repo), str(api))
+        for repo in (self.repo, api):
+            git(repo, "switch", "-c", "release/v0.3.0")
+        (self.repo / "file.txt").write_text("candidate")
+        candidate = self.commit("opt in")
+        opts = argparse.Namespace(
+            sources=self.path,
+            version="0.3.0",
+            rc=True,
+            preview=None,
+            source_only=False,
+            api_base=None,
+            engine_base=None,
+        )
+        lock = load_lock()
+        for record in lock["sources"].values():
+            record.update(base=self.base, revision=self.head)
+        with patch("release.load_lock", return_value=lock):
+            spec, payloads = source_pair(opts)
+        self.assertEqual(spec["channel"], "candidate")
+        self.assertIsNone(spec["source_tag"])
+        self.assertEqual(spec["sources"]["exllamav3"]["revision"], candidate)
+        self.assertEqual(spec["sources"]["tabbyAPI"]["revision"], self.head)
+        for repo in (self.repo, api):
+            rec = spec["sources"][repo.name]
+            self.assertEqual(rec["branch"], "release/v0.3.0")
+            self.assertIsNone(rec["tag"])
+            self.assertEqual(rev(repo, "localllm"), self.head)
+            self.assertFalse(git(repo, "tag", "--list", "localllm-v0.3.0"))
+            verify_record(repo, rec, payloads[rec["patch"]])
+            bundle = self.path / candidate_bundle(repo, rec, self.path)["name"]
+            offline = self.path / (repo.name + "-offline")
+            git(self.path, "clone", "--quiet", "--branch", rec["branch"], str(bundle), str(offline))
+            self.assertEqual(tree(offline), rec["tree"])
+            self.assertFalse(git(offline, "tag", "--list"))
+            with self.assertRaises(ValueError):
+                check_bundle(offline, {**rec, "branch": "localllm"}, bundle)
+            with self.assertRaises(ValueError):
+                candidate_bundle(repo, rec, self.path)
+        opts.source_only = True
+        with self.assertRaises(ValueError):
+            source_pair(opts)
+        opts.source_only = False
+        git(api, "switch", "localllm")
+        with patch("release.load_lock", return_value=spec), self.assertRaises(ValueError):
+            source_pair(opts)
+
 
 class ManifestTests(unittest.TestCase):
+    def test_rc_manifest_requires_a_matching_local_wheel_and_no_release_tags(self):
+        lock = load_lock()
+        wheel = dict(
+            name="exllamav3-1.7.1+localllm039.cu130.torch2.11.0-cp312-cp312-win_amd64.whl",
+            bytes=123,
+            sha256="a" * 64,
+        )
+        bundles = [dict(name=key + ".bundle", bytes=200, sha256="f" * 64) for key in lock["sources"]]
+        lock.update(channel="candidate", version="0.3.9", source_tag=None, assets=[wheel, *bundles])
+        for record in lock["sources"].values():
+            record.update(tag=None, branch="release/v0.3.9")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "versions.json"
+            path.write_text(json.dumps(lock))
+            self.assertEqual(load_lock(Path(d)), lock)
+            for delta in (
+                dict(source_tag="v0.3.9"),
+                dict(assets=[]),
+                dict(assets=[wheel, wheel]),
+                dict(assets=[wheel]),
+                dict(assets=[wheel, bundles[0], bundles[0]]),
+                dict(assets=[dict(wheel, sha256="none"), *bundles]),
+                dict(assets=[dict(wheel, name="../" + wheel["name"]), *bundles]),
+                dict(version="0.3.8.4"),
+            ):
+                path.write_text(json.dumps({**lock, **delta}))
+                with self.assertRaises(ValueError):
+                    load_lock(Path(d))
+            for delta in (dict(branch="localllm"), dict(tag="localllm-v0.3.9")):
+                with patch.dict(lock["sources"]["tabbyAPI"], delta):
+                    path.write_text(json.dumps(lock))
+                    with self.assertRaises(ValueError):
+                        load_lock(Path(d))
+
     def test_subtests_are_separate(self):
         xml = ElementTree.fromstring(
             '<testsuites><testsuite tests="7" failures="0" errors="0" skipped="1">'

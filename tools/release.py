@@ -125,6 +125,19 @@ def history(sources):
 
 def verify(args):
     lock = load_lock()
+    if args.artifacts:
+        require(lock["channel"] == "candidate", "Use --artifacts with a candidate manifest")
+        for asset in lock["assets"]:
+            path = args.artifacts / asset["name"]
+            require(
+                path.stat().st_size == asset["bytes"] and file_hash(path) == asset["sha256"],
+                "Candidate asset mismatch: " + asset["name"],
+            )
+            if path.suffix == ".whl":
+                args.wheel = path
+            else:
+                check_bundle(args.sources / path.stem, lock["sources"][path.stem], path)
+            print("Verified", asset["name"])
     for name, r in lock["sources"].items():
         repo = args.sources / name
         verify_record(repo, r, (ROOT / r["patch"]).read_bytes(), args.remote)
@@ -134,13 +147,13 @@ def verify(args):
     if args.history:
         history(args.sources)
     if args.wheel:
-        if lock["channel"] == "release":
+        if lock["channel"] in ("release", "candidate"):
             (info,) = [a for a in lock["assets"] if a["name"].endswith(".whl")]
             require(
                 info["name"] == args.wheel.name
                 and info["sha256"] == file_hash(args.wheel)
                 and info["bytes"] == args.wheel.stat().st_size,
-                "Release wheel does not match versions.json",
+                "Wheel does not match versions.json",
             )
         print(
             verify_wheel(args.wheel, args.sources / "exllamav3", lock["sources"]["exllamav3"]["revision"])
@@ -163,18 +176,37 @@ def patch_bytes(repo, base, tip):
     )
 
 
+def check_bundle(repo, record, path):
+    git(repo, "bundle", "verify", str(path.resolve()))
+    refs = text(repo, "bundle", "list-heads", str(path.resolve())).split()
+    require(
+        refs == [record["revision"], "refs/heads/" + record["branch"]],
+        "Unexpected refs in " + path.name,
+    )
+
+
+def candidate_bundle(repo, record, dest):
+    """Export only the reviewed branch and its ancestors. No other remotes, tags or local refs."""
+    path = dest.resolve() / (repo.name + ".bundle")
+    require(not path.exists(), "Use a new output directory for candidate sources")
+    git(repo, "bundle", "create", str(path), "refs/heads/" + record["branch"])
+    check_bundle(repo, record, path)
+    return dict(name=path.name, bytes=path.stat().st_size, sha256=file_hash(path))
+
+
 def source_pair(opts):
     spec = load_lock()
     version = opts.version
     require(re.fullmatch(r"\d+(?:\.\d+){2,3}(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?", version), "Invalid version")
     is_preview = bool(opts.preview)
     require(is_preview == ("+" in version), "Preview versions need a local suffix such as +kfc.1")
-    branch = opts.preview or "localllm"
+    require(not opts.source_only or is_preview, "Only a preview may omit the wheel")
+    branch = opts.preview or ("release/v" + version if opts.rc else "localllm")
     git(opts.sources / "exllamav3", "check-ref-format", "--branch", branch)
     spec.update(
         version=version,
-        channel="preview" if is_preview else "release",
-        source_tag=None if is_preview else "v" + version,
+        channel="preview" if is_preview else "candidate" if opts.rc else "release",
+        source_tag=None if is_preview or opts.rc else "v" + version,
         assets=[],
     )
     changes = {}
@@ -182,8 +214,11 @@ def source_pair(opts):
         repo = opts.sources / name
         new_base = opts.engine_base if name == "exllamav3" else opts.api_base
         base = rev(repo, new_base or r["base"])
-        sha = rev(repo, branch)
+        sha = rev(repo, "refs/heads/" + branch)
         require(rev(repo) == sha, f"{name}: use a worktree checked out at {branch}")
+        if opts.rc:
+            require(text(repo, "branch", "--show-current") == branch, f"{name}: check out {branch}")
+            git(repo, "merge-base", "--is-ancestor", "refs/heads/localllm", sha)
         require(
             not text(repo, "status", "--porcelain", "--untracked-files=no"),
             f"Commit tracked changes in {name}",
@@ -202,7 +237,7 @@ def source_pair(opts):
             base=base,
             revision=sha,
             tree=expected,
-            tag=None if is_preview else "localllm-v" + version,
+            tag=None if is_preview or opts.rc else "localllm-v" + version,
             branch=branch,
             patch_sha256=digest(patch),
         )
@@ -258,10 +293,11 @@ def candidate(opts):
         report["wheel"] = info
         if not is_preview:
             artifact = {k: info[k] for k in ("name", "bytes", "sha256")}
-            artifact["url"] = (
-                f"https://github.com/{PROJECT}/LocalLLM/releases/download/v{opts.version}/"
-                + quote(wheel.name)
-            )
+            if spec["channel"] == "release":
+                artifact["url"] = (
+                    f"https://github.com/{PROJECT}/LocalLLM/releases/download/v{opts.version}/"
+                    + quote(wheel.name)
+                )
             spec["assets"].append(artifact)
         subprocess.run(
             [
@@ -291,6 +327,9 @@ def candidate(opts):
             save(dest, wheel.read_bytes())
         require(file_hash(dest) == info["sha256"], "Copied wheel differs from verified candidate")
         report["results"] = tested["results"]
+        if opts.rc:
+            for name, record in spec["sources"].items():
+                spec["assets"].append(candidate_bundle(opts.sources / name, record, dest.parent))
     else:
         require(is_preview and not opts.wheel, "Source-only generation is only for unreleased previews")
     changes["versions.json"] = (json.dumps(spec, indent=2) + "\n").encode()
@@ -299,9 +338,13 @@ def candidate(opts):
     checksums = "".join(f"{digest(data)}  {file}\n" for file, data in sorted(changes.items()))
     if "wheel" in report:
         checksums += f"{info['sha256']}  artifacts/{info['name']}\n"
+    for asset in spec["assets"]:
+        if asset["name"].endswith(".bundle"):
+            checksums += f"{asset['sha256']}  artifacts/{asset['name']}\n"
     save(opts.out / "SHA256SUMS.txt", checksums.encode())
     report.update(
         version=opts.version,
+        channel=spec["channel"],
         source_only=opts.source_only,
         sources={k: v["revision"] for k, v in spec["sources"].items()},
     )
@@ -350,13 +393,20 @@ def main():
             command.add_argument("--remote", action="store_true")
             command.add_argument("--history", action="store_true")
             command.add_argument("--lint", action="store_true")
+            command.add_argument("--artifacts", type=Path, help="Verify the RC wheel and both Git bundles")
         else:
             command.add_argument("--out", type=Path, required=True)
         if name != "changes":
             command.add_argument("--wheel", type=Path)
         if name == "candidate":
             command.add_argument("--version", required=True)
-            command.add_argument("--preview", metavar="FEATURE_BRANCH")
+            channel = command.add_mutually_exclusive_group()
+            channel.add_argument("--preview", metavar="FEATURE_BRANCH")
+            channel.add_argument(
+                "--rc",
+                action="store_true",
+                help="Test release/v<VERSION> and its wheel before advancing localllm or creating tags",
+            )
             command.add_argument("--api-base")
             command.add_argument("--engine-base")
             command.add_argument("--apply", action="store_true")

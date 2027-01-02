@@ -2,7 +2,7 @@
 # Install the exact sources in versions.json from the forks, or reconstruct them
 # from the official bases with -Source Patch. Existing installations are preserved.
 param(
-    [ValidateSet("Fork","Patch")] [string]$Source = "Fork",
+    [ValidateSet("Auto","Bundle","Fork","Patch")] [string]$Source = "Auto",
     [switch]$CheckOnly
 )
 
@@ -11,6 +11,13 @@ $root = $PSScriptRoot
 $src  = Join-Path $root "src"
 $lock = [IO.File]::ReadAllText((Join-Path $root "versions.json")) | ConvertFrom-Json
 if ($lock.schema -ne 1) { throw "Unsupported versions.json schema" }
+# Candidate branches can be local. Rebuild their trees without unpublished Git refs.
+if ($Source -eq "Auto") {
+    if ($lock.channel -ne "candidate") { $Source = "Fork" }
+    elseif ((Test-Path -LiteralPath (Join-Path $root "dist\exllamav3.bundle")) -or
+            (Test-Path -LiteralPath (Join-Path $root "dist\tabbyAPI.bundle"))) { $Source = "Bundle" }
+    else { $Source = "Patch" }
+}
 $names = @("exllamav3","tabbyAPI")
 
 function Invoke-SourceGit {
@@ -45,6 +52,21 @@ function Test-SourceLock {
     Write-Host "[verified] $Repo $tree" -ForegroundColor Green
 }
 
+if ($Source -eq "Bundle") {
+    if ($lock.channel -ne "candidate") { throw "Expected a candidate manifest" }
+    $wheels = @($lock.assets | Where-Object { $_.name -match '^exllamav3-[a-zA-Z0-9+._-]+-cp312-cp312-win_amd64\.whl$' })
+    if ($wheels.Count -ne 1) { throw "Expected exactly one Windows wheel" }
+    # Validate the entire kit before creating either checkout.
+    foreach ($fileName in @("exllamav3.bundle","tabbyAPI.bundle",$wheels[0].name)) {
+        $asset = @($lock.assets | Where-Object { $_.name -ceq $fileName })
+        $path = Join-Path $root ("dist\" + $fileName)
+        if ($asset.Count -ne 1 -or !(Test-Path -LiteralPath $path -PathType Leaf) -or
+            (Get-Item -LiteralPath $path).Length -ne $asset[0].bytes -or
+            (Get-SourceDigest $path) -ne $asset[0].sha256) {
+            throw "Missing or damaged candidate file: $fileName"
+        }
+    }
+}
 foreach ($name in $names) {
     $r = $lock.sources.$name
     foreach ($id in @($r.revision,$r.base,$r.tree)) {
@@ -53,7 +75,7 @@ foreach ($name in $names) {
     if ($r.branch -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._/-]*$' -or
         ($r.tag -and $r.tag -notmatch '^localllm-v[0-9.]+$')) { throw "Invalid source ref for $name" }
     if ($r.patch -ne "patches/$name.patch") { throw "Invalid patch path for $name" }
-    if ($Source -eq "Patch" -or $CheckOnly) {
+    if ($Source -ne "Fork" -or $CheckOnly) {
         $patch = Join-Path $root $r.patch
         if ((Get-SourceDigest $patch) -ne $r.patch_sha256) {
             throw "Patch digest mismatch for $name"
@@ -74,13 +96,25 @@ foreach ($name in $names) {
     }
     if (Test-Path -LiteralPath $dir) { throw "Refusing to replace $dir" }
     $stage = Join-Path $src (".stage-" + $name + "-" + [guid]::NewGuid().ToString("N").Substring(0,8))
-    $aliasName = if ($Source -eq "Fork") { "fork" } else { "origin" }
-    $url = if ($Source -eq "Fork") { $r.fork } else { $r.upstream }
-    if ($url -notmatch '^https://github\.com/[\w.-]+/[\w.-]+\.git$') { throw "Unexpected source URL" }
+    foreach ($remote in @($r.fork, $r.upstream)) {
+        if ($remote -notmatch '^https://github\.com/[\w.-]+/[\w.-]+\.git$') { throw "Unexpected source URL" }
+    }
+    $aliasName = if ($Source -eq "Bundle") { "bundle" } elseif ($Source -eq "Fork") { "fork" } else { "origin" }
+    $url = if ($Source -eq "Bundle") { Join-Path $root "dist\$name.bundle" }
+           elseif ($Source -eq "Fork") { $r.fork } else { $r.upstream }
     Write-Host "[clone] $url" -ForegroundColor Cyan
     Invoke-SourceGit $root @("clone","--quiet","--no-checkout","--no-recurse-submodules","--origin",$aliasName,
                              "-c","core.autocrlf=false","--",$url,$stage)
-    if ($Source -eq "Fork") {
+    if ($Source -eq "Bundle") {
+        Invoke-SourceGit $stage @("merge-base","--is-ancestor",$r.base,$r.revision)
+        $bundleTip = Invoke-SourceGit $stage @("rev-parse",("refs/remotes/bundle/" + $r.branch))
+        if ($bundleTip -ne $r.revision -or $r.branch -ne ("release/v" + $lock.version)) {
+            throw "Candidate source mismatch for $name"
+        }
+        Invoke-SourceGit $stage @("checkout","-q","--no-track","-b",$r.branch,$r.revision)
+        Invoke-SourceGit $stage @("remote","add","origin",$r.upstream)
+        Invoke-SourceGit $stage @("remote","add","fork",$r.fork)
+    } elseif ($Source -eq "Fork") {
         Invoke-SourceGit $stage @("remote","add","origin",$r.upstream)
         if ($r.tag) {
             $tagCommit = Invoke-SourceGit $stage @("rev-parse",("refs/tags/" + $r.tag + "^{commit}"))
@@ -128,6 +162,6 @@ foreach ($d in "models", "logs", "tmp", "kv_disk_cache", "expert_stats") {
 Write-Host ""
 Write-Host "Done. Next steps (see README.md):" -ForegroundColor Green
 Write-Host "  1. Create .venv (Python 3.12) and install torch cu130 + TabbyAPI requirements"
-Write-Host "  2. Run build_exllamav3.ps1 to compile the patched ExLlamaV3"
+Write-Host "  2. Install the matching wheel or compile with build_exllamav3.ps1"
 Write-Host "  3. Put models into .\models and edit llama-swap.yaml for your GPU/RAM"
 Write-Host "  4. Double-click the .vbs launcher to start the tray"
