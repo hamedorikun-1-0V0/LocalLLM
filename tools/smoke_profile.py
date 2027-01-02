@@ -151,6 +151,14 @@ async def exercise(home, run, report):
         before = (await query("/v1/status"))["cache"]
         metrics = await query("/metrics")
         after = (await query("/v1/status"))["cache"]
+        promotion = run["env"].get("EXL3_MOE_CPU_PROMOTE") == "2"
+        # Disabled tiers do not have a live controller. Their Prometheus counters
+        # must still read zero, while active tiers must expose real status values.
+        optional = set()
+        if not after["disk_max_bytes"]:
+            optional.add("disk_page_waits")
+        if not promotion:
+            optional.add("moe_fixed_swaps")
         for name, key, factor in (
             ("ngram_wait_seconds_total", "ngram_wait_ms", 0.001),
             ("kv_cache_page_waits_total", "disk_page_waits", 1),
@@ -158,11 +166,14 @@ async def exercise(home, run, report):
         ):
             (sample,) = [line for line in metrics.splitlines() if line.startswith("tabbyapi:" + name + " ")]
             value = float(sample.split()[-1])
+            if key in optional:
+                require(value == before.get(key, 0) == after.get(key, 0) == 0, "Inactive counter: " + key)
+                continue
             require(
                 before[key] * factor - 1e-6 <= value <= after[key] * factor + 1e-6,
                 "Counter mismatch: " + key,
             )
-        swaps = after["moe_fixed_swaps"]
+        swaps = after.get("moe_fixed_swaps", 0)
         if report["fixed_swap"] == "off":
             require(swaps == 0, "Unexpected fixed exchange in the default profile")
         require(after["ngram_small_lookups"] > 0, "Expected small n-gram lookups")
@@ -171,8 +182,8 @@ async def exercise(home, run, report):
             cached_tokens=cached,
             metrics_verified=True,
             fixed_swaps=swaps,
-            batches=after["moe_fixed_batches"],
-            max_swap_ms=after["moe_fixed_max_ms"],
+            batches=after["moe_fixed_batches"] if promotion else 0,
+            max_swap_ms=after["moe_fixed_max_ms"] if promotion else 0,
             disk_bytes=after["disk_max_bytes"],
             ngram_lookups=after["ngram_small_lookups"],
         )
