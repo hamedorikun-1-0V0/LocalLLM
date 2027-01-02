@@ -237,7 +237,7 @@ models:
       --draft-confidence 0.4
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
-  "qwen4-dflash-kfc":
+  "qwen4-dflash-kfc": &kfc350
     name: "Qwen4-35B EXL3-KFC-v2-3.50 (256K + DFlash2-V3 · 日常主力)"
     description: "v0.3.8.4 Wave-11 混K日常主力档 (EXL3-KFC-v2-3.50bpw，split=156)：单核 7 档合一 dp4a + 多流 CUDA Graph DAG + 原生 BF16 共享专家接入 40 层 Split CUDA Graph + 半比特 AVX-VNNI/Split-K + Shadow 零 D2H 动态换槽 (52 钉死 + 48 动态槽) + 动态槽零磁盘弹性借还与 16K 弹性大预填 (EXL3_PREFILL_ELASTIC_JUMBO=1，>=48K 自动 0.27s 借 2.5G / 0.63s 收回) + BOOST-03 弹性热槽 (最多 +12 席，本地显存地板 512 MiB) + 变长 INT8 预填去碎片 + 256K QSA 8,6 KV + 按需读图 + DFlash2-CN-V3 + 65K 提案头"
     aliases:
@@ -489,7 +489,7 @@ models:
       --draft-confidence 0.4
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
 
-  "qwen4-dflash-kfc-450":
+  "qwen4-dflash-kfc-450": &kfc450
     name: "Qwen4-35B EXL3-KFC-v2-4.50 (256K + DFlash2-V3 · 高精度)"
     description: "v0.3.8.4 高精度混K档 (EXL3-KFC-v2-4.50bpw，split=180，8 个动态槽较 32 槽约省 1.5 GiB 物理内存，按层自动选择 4 或 5 位动态上限 EXL3_MOE_MIXED_DYN_MAX_K=auto，配合双区选择性锁页实现全 40 层 6,307/6,307 可换入专家 100% 锁页与全层 BOOST-03，并支持 Vision 读图零磁盘微借 960+ MiB)。使用独立热度目录，锁页预算 11 GiB，连续长输入预填上限 4096；若宿主机内存充裕可改设 EXL3_MOE_MIXED_DYN_SLOTS=32 与 EXL3_PREFILL_ELASTIC_JUMBO=1 解锁 16K 弹性大预填。支持 256K QSA 8,6 KV、按需读图、DFlash2-CN-V3 与 65K 提案头。"
     aliases:
@@ -615,6 +615,52 @@ models:
       --dynamic-draft true
       --draft-confidence 0.4
     cmdStop: "D:\\LocalLLM\\.venv\\Scripts\\python.exe D:\\LocalLLM\\stop_tabby_graceful.py ${PORT} ${PID}"
+
+  # 代码档继承同位宽的 env、权重名和停止命令。只在启动器中启用可选优化。
+  # 修改日常档的命令行参数时，请同步调整对应代码档的 cmd。
+  "qwen4-dflash-kfc-code":
+    <<: *kfc350
+    name: "KFC v2 3.50 代码档 (256K + DFlash2)"
+    description: "与 3.50 日常档共用权重。启用多行验证和生成中的锁页专家对换，BOOST 最多 4 槽，按会话单独保存热度。适合较长代码，聊天可切回原档。"
+    aliases: ["qwen4-kfc-code"]
+    cmd: |
+      D:\LocalLLM\.venv\Scripts\python.exe
+      D:\LocalLLM\run_tabby_managed.py
+      --localllm-kfc-code
+      --host 127.0.0.1
+      --port ${PORT}
+      --disable-auth true
+      --model-name Qwen4-35B-A3B-EXL3-KFC-v2-3.50bpw
+      --cpu-moe-split-experts 156
+      --cpu-moe-pinned-arena true
+      --draft-mode model
+      --draft-model-dir D:\LocalLLM\models
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
+      --draft-num-tokens 8
+      --dynamic-draft true
+      --draft-confidence 0.4
+
+  "qwen4-dflash-kfc-450-code":
+    <<: *kfc450
+    name: "KFC v2 4.50 代码档 (256K + DFlash2)"
+    description: "与 4.50 日常档共用权重。启用多行验证和生成中的锁页专家对换，BOOST 最多 4 槽，按会话单独保存热度。适合较长代码，聊天可切回原档。"
+    aliases: ["qwen4-kfc-450-code"]
+    cmd: |
+      D:\LocalLLM\.venv\Scripts\python.exe
+      D:\LocalLLM\run_tabby_managed.py
+      --localllm-kfc-code
+      --host 127.0.0.1
+      --port ${PORT}
+      --disable-auth true
+      --model-name Qwen4-35B-A3B-EXL3-KFC-v2-4.50bpw
+      --cpu-moe-split-experts 180
+      --cpu-moe-pinned-arena true
+      --draft-mode model
+      --draft-model-dir D:\LocalLLM\models
+      --draft-model-name Qwen4-35B-A3B-Dflash2-CN-V3-EXL3-5.0bpw
+      --draft-num-tokens 8
+      --dynamic-draft true
+      --draft-confidence 0.4
 
   "qwen4-dflash-512k":
     name: "Qwen4-35B Unbound v1.4 (512K 超长文档 + DFlash2-V3 + 弹性16K预填)"

@@ -1,0 +1,108 @@
+"""Exercise the same model commands and environment as the proxy, without a desktop."""
+
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import run_tabby_managed as managed
+
+ROOT = Path(__file__).resolve().parents[1]
+BASES = ("qwen4-dflash-kfc", "qwen4-dflash-kfc-450")
+
+
+class ProfileTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.models = yaml.safe_load((ROOT / "llama-swap.example.yaml").read_bytes())["models"]
+
+    def command(self, model_id):
+        item = self.models[model_id]
+        env = dict(line.split("=", 1) for line in item["env"])
+        self.assertEqual(len(env), len(item["env"]), "Duplicate environment key in " + model_id)
+        return item["cmd"].split()[2:], env
+
+    def test_no_ambiguous_proxy_names(self):
+        names = set()
+        for key, model in self.models.items():
+            for name in [key, *model.get("aliases", [])]:
+                self.assertNotIn(name.casefold(), names)
+                names.add(name.casefold())
+
+    def test_ordinary_commands_are_passed_through_unchanged(self):
+        for name in self.models.keys() - {key + "-code" for key in BASES}:
+            with self.subTest(name=name):
+                args, env = self.command(name)
+                for key in (
+                    "EXL3_EXPERT_STATS_MODE",
+                    "EXL3_MOE_FIXED_SWAP",
+                    "EXL3_MOE_MIXED_GEMV_MIN_ROWS",
+                ):
+                    self.assertNotIn(key, env)
+                env["EXL3_EXPERT_STATS_EMA_ALPHA"] = "0.21"
+                before = env.copy()
+                self.assertEqual(managed._consume_local_preset(args.copy(), env), args)
+                self.assertEqual(env, before)
+
+    def test_code_presets_inherit_the_corresponding_model(self):
+        paths = set()
+        for base in BASES:
+            with self.subTest(base=base):
+                key = base + "-code"
+                item = self.models[key]
+                normal_args, normal = self.command(base)
+                args, env = self.command(key)
+                for field in ("useModelName", "cmdStop", "proxy", "checkEndpoint", "ttl"):
+                    self.assertEqual(item[field], self.models[base][field])
+                self.assertEqual(env, normal)
+                self.assertEqual(managed._consume_local_preset(args, env), normal_args)
+                path = os.path.join(normal["EXL3_EXPERT_STATS_DIR"], "kfc-code")
+                self.assertNotIn(path, paths)
+                paths.add(path)
+                self.assertEqual(
+                    env,
+                    {
+                        **normal,
+                        "EXL3_EXPERT_STATS_DIR": path,
+                        "EXL3_EXPERT_STATS_MODE": "session",
+                        "EXL3_MOE_MIXED_GEMV_MIN_ROWS": "4",
+                        "EXL3_MOE_MIXED_PREFILL_ROWS": "0",
+                        "EXL3_MOE_FIXED_SWAP": "live",
+                        "EXL3_MOE_FIXED_SWAP_PAGEABLE": "0",
+                        "EXL3_MOE_DECODE_BOOST_SLOTS": "4",
+                    },
+                )
+
+    def test_boost_cap_does_not_raise_existing_limit(self):
+        for slots, expected in (("0", "0"), ("2", "2"), ("12", "4"), ("bad", "0"), ("-4", "0")):
+            args, env = self.command(BASES[0] + "-code")
+            env["EXL3_MOE_DECODE_BOOST_SLOTS"] = slots
+            managed._consume_local_preset(args, env)
+            self.assertEqual(env["EXL3_MOE_DECODE_BOOST_SLOTS"], expected)
+
+    def test_managed_entry_strips_private_switch_before_running_tabby(self):
+        args, env = self.command(BASES[1] + "-code")
+        normal_args, _ = self.command(BASES[1])
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["run_tabby_managed.py", *args]),
+            patch.object(sys, "path", sys.path.copy()),
+            patch.object(managed, "_disable_windows_power_throttling"),
+            patch.object(managed, "_apply_pinned_ram_headroom_guard"),
+            patch.object(managed, "_maybe_start_warm_start") as warm,
+            patch.object(managed.os, "chdir"),
+            patch.object(managed.runpy, "run_path") as entry,
+        ):
+            managed.main()
+            self.assertEqual(os.environ["EXL3_EXPERT_STATS_MODE"], "session")
+            self.assertEqual(sys.argv[1:], normal_args)
+            warm.assert_called_once_with(normal_args)
+            entry.assert_called_once_with(str(ROOT / "src/tabbyAPI/main.py"), run_name="__main__")
+
+
+if __name__ == "__main__":
+    unittest.main()

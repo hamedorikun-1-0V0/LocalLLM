@@ -311,6 +311,8 @@ $miLoad256k       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：
 $miLoadDFlash     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极速全能 (Unbound 4.22 · 256K + DFlash2 + 提案头v2)")
 $miKfc350         = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 3.50 (256K + DFlash2)")
 $miKfc450         = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 4.50 (256K + DFlash2 · 8槽高精度)")
+$miKfc350Code     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 3.50 代码档 (256K + DFlash2)")
+$miKfc450Code     = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 4.50 代码档 (256K + DFlash2)")
 $miKfcLora        = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：KFC v2 3.50 + LoRA (关闭磁盘缓存)")
 $miLoadDFlashLite = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：省内存极速 (256K + DFlash2 + ColdPool · ~11G 内存)")
 $miLoadLite       = New-Object System.Windows.Forms.ToolStripMenuItem("唤醒：极轻省内存 (128K + ColdPool · 仅 ~8.2G 内存)")
@@ -339,6 +341,15 @@ $miExit = New-Object System.Windows.Forms.ToolStripMenuItem("彻底退出（释�
 [void]$menu.Items.Add($miLoadDFlash)
 [void]$menu.Items.Add($miKfc350)
 [void]$menu.Items.Add($miKfc450)
+# setup.ps1 preserves existing YAML. Only offer new IDs present in this installation.
+function Test-ConfiguredModelId {
+    param([string]$ModelId)
+    if (-not (Test-Path -LiteralPath $script:ConfigPath -PathType Leaf)) { return $false }
+    $pattern = '^\s+["'']?' + [regex]::Escape($ModelId) + '["'']?\s*:'
+    return [bool](Select-String -LiteralPath $script:ConfigPath -Pattern $pattern -Quiet -Encoding UTF8)
+}
+if (Test-ConfiguredModelId "qwen4-dflash-kfc-code") { [void]$menu.Items.Add($miKfc350Code) }
+if (Test-ConfiguredModelId "qwen4-dflash-kfc-450-code") { [void]$menu.Items.Add($miKfc450Code) }
 [void]$menu.Items.Add($miKfcLora)
 [void]$menu.Items.Add($miLoadDFlashLite)
 [void]$menu.Items.Add($miLoadLite)
@@ -423,6 +434,8 @@ function Update-TrayVisuals {
             "qwen4-dflash" { "Unbound 4.22 DFlash2" }
             "qwen4-dflash-kfc" { "KFC v2 3.50" }
             "qwen4-dflash-kfc-450" { "KFC v2 4.50" }
+            "qwen4-dflash-kfc-code" { "KFC v2 3.50 代码档" }
+            "qwen4-dflash-kfc-450-code" { "KFC v2 4.50 代码档" }
             "qwen4-dflash-kfc-lora" { "KFC v2 3.50 + LoRA" }
             "qwen4-dflash-lite" { "省内存代码 DFlash2+ColdPool" }
             "qwen4-lite" { "极轻省内存 128K+ColdPool" }
@@ -467,6 +480,8 @@ function Update-TrayVisuals {
     $miLoadDFlash.Enabled     = $canAct -and ($st.RunningModel -ne "qwen4-dflash")
     $miKfc350.Enabled         = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc")
     $miKfc450.Enabled         = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc-450")
+    $miKfc350Code.Enabled     = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc-code")
+    $miKfc450Code.Enabled     = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc-450-code")
     $miKfcLora.Enabled        = $canAct -and ($st.RunningModel -ne "qwen4-dflash-kfc-lora")
     $miLoadDFlashLite.Enabled = $canAct -and ($st.RunningModel -ne "qwen4-dflash-lite")
     $miLoadLite.Enabled       = $canAct -and ($st.RunningModel -ne "qwen4-lite")
@@ -709,6 +724,14 @@ $miKfc350.Add_Click({
 
 $miKfc450.Add_Click({
     Invoke-WakeModel -ModelId "qwen4-dflash-kfc-450" -FriendlyName "KFC v2 4.50"
+})
+
+$miKfc350Code.Add_Click({
+    Invoke-WakeModel -ModelId "qwen4-dflash-kfc-code" -FriendlyName "KFC v2 3.50 代码档"
+})
+
+$miKfc450Code.Add_Click({
+    Invoke-WakeModel -ModelId "qwen4-dflash-kfc-450-code" -FriendlyName "KFC v2 4.50 代码档"
 })
 
 $miKfcLora.Add_Click({

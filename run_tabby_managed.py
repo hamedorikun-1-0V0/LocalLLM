@@ -9,6 +9,29 @@ import urllib.error
 import urllib.request
 
 
+def _consume_local_preset(argv: list[str], env) -> list[str]:
+    """Apply the optional code profile before TabbyAPI or the engine is imported."""
+    if not argv or argv[0] != "--localllm-kfc-code":
+        return argv
+    # Never train the everyday model's placement profile on the optional code path.
+    root = env.get("EXL3_EXPERT_STATS_DIR") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "expert_stats"
+    )
+    env["EXL3_EXPERT_STATS_DIR"] = os.path.join(root, "kfc-code")
+    env["EXL3_EXPERT_STATS_MODE"] = "session"
+    env["EXL3_MOE_MIXED_GEMV_MIN_ROWS"] = "4"
+    env["EXL3_MOE_MIXED_PREFILL_ROWS"] = "0"
+    env["EXL3_MOE_FIXED_SWAP"] = "live"
+    env["EXL3_MOE_FIXED_SWAP_PAGEABLE"] = "0"
+    # Match the validated four-slot cap without raising a user's lower limit.
+    try:
+        slots = int(env.get("EXL3_MOE_DECODE_BOOST_SLOTS", "4"))
+    except ValueError:
+        slots = 0
+    env["EXL3_MOE_DECODE_BOOST_SLOTS"] = str(max(0, min(4, slots)))
+    return argv[1:]
+
+
 class _MEMORYSTATUSEX(ctypes.Structure):
     _fields_ = [
         ("dwLength", ctypes.c_ulong),
@@ -257,6 +280,7 @@ def _disable_windows_power_throttling():
 
 
 def main():
+    sys.argv[1:] = _consume_local_preset(sys.argv[1:], os.environ)
     _disable_windows_power_throttling()
     _apply_pinned_ram_headroom_guard()
     _maybe_start_warm_start(sys.argv[1:])
