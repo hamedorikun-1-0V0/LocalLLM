@@ -20,6 +20,7 @@ ENGINE = """tests/util tests/cache tests/generator tests/modules/moe tests/modul
 tests/moe_cpu/test_promote_step.py tests/moe_cpu/test_swap_candidates.py
 tests/moe_cpu/test_swap_sweep_inference_mode.py tests/moe_cpu/test_split_defer_guard.py
 tests/moe_cpu/test_stream_layout.py tests/moe_cpu/test_pinned_arena_windows.py
+tests/modules/linear/test_linear_lora_graph.py tests/modules/linear/test_lora_runtime.py
 tests/loader/test_autosplit_cleanup.py tests/loader/test_stloader_win_nobuf.py""".split()
 MIXED = """tests/modules/moe/test_mixed_k_kfc.py tests/modules/moe/test_kfc_fixed_swap.py
 tests/modules/moe/test_kfc_grouped.py tests/moe_cpu/test_session_routes.py tests/util/test_kfc_capture_and_loader.py
