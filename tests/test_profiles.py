@@ -60,7 +60,7 @@ class ProfileTests(unittest.TestCase):
                 args, env = self.command(key)
                 for field in ("useModelName", "cmdStop", "proxy", "checkEndpoint", "ttl"):
                     self.assertEqual(item[field], self.models[base][field])
-                self.assertEqual(env, normal)
+                self.assertEqual(env, {**normal, "EXL3_MOE_DECODE_BOOST_SLOTS": "4"})
                 self.assertEqual(managed._consume_local_preset(args, env), normal_args)
                 path = os.path.join(normal["EXL3_EXPERT_STATS_DIR"], "kfc-code")
                 self.assertNotIn(path, paths)
@@ -79,10 +79,13 @@ class ProfileTests(unittest.TestCase):
                     },
                 )
 
-    def test_boost_cap_does_not_raise_existing_limit(self):
-        for slots, expected in (("0", "0"), ("2", "2"), ("12", "4"), ("bad", "0"), ("-4", "0")):
+    def test_boost_setting_respects_explicit_value_and_defaults_when_unset(self):
+        for slots, expected in ((None, "4"), ("", "4"), ("0", "0"), ("2", "2"), ("8", "8"), ("12", "12"), ("bad", "0"), ("-4", "0")):
             args, env = self.command(BASES[0] + "-code")
-            env["EXL3_MOE_DECODE_BOOST_SLOTS"] = slots
+            if slots is None:
+                env.pop("EXL3_MOE_DECODE_BOOST_SLOTS", None)
+            else:
+                env["EXL3_MOE_DECODE_BOOST_SLOTS"] = slots
             managed._consume_local_preset(args, env)
             self.assertEqual(env["EXL3_MOE_DECODE_BOOST_SLOTS"], expected)
 

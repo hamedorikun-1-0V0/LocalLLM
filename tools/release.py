@@ -6,6 +6,7 @@ import argparse
 import ast
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,7 +77,9 @@ def lint(repo, commit, name):
         issues = [line for p in files for line in duplicate_defs(p.read_bytes(), str(p.relative_to(dest)))]
         if issues:
             print("\n".join(issues), flush=True)
-        p = subprocess.run(["ruff", "check", "--no-cache", "--select", "F821,F822", str(package)], cwd=dest)
+        ruff = shutil.which("ruff")
+        require(ruff, "ruff not found on PATH; install ruff before running release lint")
+        p = subprocess.run([ruff, "check", "--no-cache", "--select", "F821,F822", str(package)], cwd=dest)
         require(p.returncode == 0 and not issues, f"{name} release checks failed")
         print(f"{name} checked {len(files)} modules")
 

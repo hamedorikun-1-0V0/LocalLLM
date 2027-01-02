@@ -16,6 +16,7 @@ from release import (
     changes,
     check_bundle,
     duplicate_defs,
+    lint,
     patch_bytes,
     source_pair,
     verify_record,
@@ -244,6 +245,27 @@ class ManifestTests(unittest.TestCase):
         ok = b"class M:\n @property\n def run(self): pass\n @run.setter\n def run(self,value): pass\n"
         self.assertEqual(len(list(duplicate_defs(bad, "bad.py"))), 1)
         self.assertFalse(list(duplicate_defs(ok, "ok.py")))
+
+    def test_lint_reports_missing_ruff_clearly(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            git(repo, "init", "--quiet", "--initial-branch=main")
+            (repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            git(repo, "add", "mod.py")
+            git(
+                repo,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "init",
+            )
+            with patch("release.shutil.which", return_value=None), self.assertRaisesRegex(ValueError, "ruff not found"):
+                lint(repo, rev(repo), "tabbyAPI")
 
 
 if __name__ == "__main__":

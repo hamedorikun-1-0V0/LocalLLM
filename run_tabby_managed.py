@@ -23,12 +23,16 @@ def _consume_local_preset(argv: list[str], env) -> list[str]:
     env["EXL3_MOE_MIXED_PREFILL_ROWS"] = "0"
     env["EXL3_MOE_FIXED_SWAP"] = "live"
     env["EXL3_MOE_FIXED_SWAP_PAGEABLE"] = "0"
-    # Match the validated four-slot cap without raising a user's lower limit.
-    try:
-        slots = int(env.get("EXL3_MOE_DECODE_BOOST_SLOTS", "4"))
-    except ValueError:
-        slots = 0
-    env["EXL3_MOE_DECODE_BOOST_SLOTS"] = str(max(0, min(4, slots)))
+    # Respect an explicit YAML/user BOOST limit; only supply the conservative 4-slot default when unset.
+    raw_slots = str(env.get("EXL3_MOE_DECODE_BOOST_SLOTS", "")).strip()
+    if not raw_slots:
+        env["EXL3_MOE_DECODE_BOOST_SLOTS"] = "4"
+    else:
+        try:
+            slots = int(raw_slots)
+        except ValueError:
+            slots = 0
+        env["EXL3_MOE_DECODE_BOOST_SLOTS"] = str(max(0, slots))
     return argv[1:]
 
 
